@@ -1,0 +1,28 @@
+active_profile = "default"
+
+[profiles.default]
+model = "gpt-5"
+base_url = "http://127.0.0.1:8317/v1"
+api_key = "replace-with-your-api-key"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer"
+reasoning_effort = "high"
+max_output_tokens = 1800
+request_timeout_seconds = 90.0
+disable_response_storage = true
+send_legacy_api_key_headers = false
+user_agent = "pdf-conversition/0.1"
+
+[profiles.slot_2]
+model = "gpt-5"
+base_url = "http://127.0.0.1:8317/v1"
+api_key = "replace-with-your-api-key"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer"
+reasoning_effort = "high"
+max_output_tokens = 1800
+request_timeout_seconds = 90.0
+disable_response_storage = true
+send_legacy_api_key_headers = false
+user_agent = "pdf-conversition/0.1"
+

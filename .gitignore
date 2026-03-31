@@ -1,0 +1,44 @@
+# OS / editor
+Thumbs.db
+.DS_Store
+
+# Python cache / packaging
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.pytest_tmp/
+.pytest_tmp*/
+pytest-cache-files-*/
+.venv/
+venv/
+env/
+*.egg-info/
+.eggs/
+
+# Local config
+code/GPT/config/providers.toml
+
+# Runtime logs
+*.log
+
+# Inputs / generated artifacts
+source_file/*
+!source_file/.gitkeep
+
+workspace/*
+!workspace/.gitkeep
+
+workspace_test*/
+demo_workspace/
+result/*
+!result/.gitkeep
+
+tmp/
+tmp_*/
+
+# Ad-hoc debug / smoke outputs
+tmp_crop_validate_*/
+tmp_stage4_smoke/
+

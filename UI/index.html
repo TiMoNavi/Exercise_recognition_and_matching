@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>书任务看板</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Task-First Pipeline Board</p>
+          <h1>书任务看板</h1>
+          <p class="hero-copy">stage0 负责导入，后续每本书作为独立 task 管理、运行、重试和排障。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="refreshBoardBtn" class="ghost-button">刷新任务板</button>
+          <button id="runStage0Btn" class="primary-button">运行 stage0 全量导入</button>
+        </div>
+      </header>
+
+      <section class="control-panel">
+        <div class="panel-title-row">
+          <h2>运行参数</h2>
+          <div id="flashMessage" class="flash-message"></div>
+        </div>
+        <div class="form-grid">
+          <label>
+            <span>source_root</span>
+            <input id="sourceRootInput" type="text" value="source_file" />
+          </label>
+          <label>
+            <span>workspace_root</span>
+            <input id="workspaceRootInput" type="text" value="workspace" />
+          </label>
+          <label>
+            <span>provider_profile</span>
+            <input id="providerProfileInput" type="text" placeholder="可选" />
+          </label>
+          <label>
+            <span>model</span>
+            <input id="modelInput" type="text" value="gpt-5.4" />
+          </label>
+          <label>
+            <span>reasoning_effort</span>
+            <select id="reasoningInput">
+              <option value="high" selected>high</option>
+              <option value="medium">medium</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label>
+            <span>stage0_parallelism</span>
+            <input type="text" value="1 (fixed)" disabled />
+          </label>
+          <label>
+            <span>stage1_5_parallelism</span>
+            <input id="maxParallelTasksInput" type="number" min="1" value="2" />
+          </label>
+          <label>
+            <span>dpi</span>
+            <input id="dpiInput" type="number" min="72" value="200" />
+          </label>
+          <label>
+            <span>prefix_limit</span>
+            <input id="prefixLimitInput" type="number" min="1" value="12" />
+          </label>
+          <label>
+            <span>suffix_limit</span>
+            <input id="suffixLimitInput" type="number" min="1" value="12" />
+          </label>
+          <label>
+            <span>max_question_pages</span>
+            <input id="maxQuestionPagesInput" type="number" min="1" placeholder="可选" />
+          </label>
+          <label>
+            <span>max_answer_pages</span>
+            <input id="maxAnswerPagesInput" type="number" min="1" placeholder="可选" />
+          </label>
+        </div>
+        <p class="muted-meta">stage0 is fixed at 1. Updating stage1_5_parallelism auto-saves the shared cross-document task concurrency.</p>
+        <div class="toggle-row">
+          <label class="toggle">
+            <input id="resumeInput" type="checkbox" checked />
+            <span>resume</span>
+          </label>
+          <label class="toggle">
+            <input id="moveCataloguePagesInput" type="checkbox" checked />
+            <span>move_catalogue_pages</span>
+          </label>
+          <label class="toggle">
+            <input id="stripPagesInput" type="checkbox" checked />
+            <span>strip_pages</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="summary-strip">
+        <div id="stage0SummaryCard" class="summary-card"></div>
+        <div id="boardCounts" class="summary-card summary-wide"></div>
+        <div class="summary-card summary-actions">
+          <button id="runSelectedBtn" class="accent-button">运行选中任务 1→5</button>
+          <div id="selectionInfo" class="selection-info">未选择任务</div>
+        </div>
+      </section>
+
+      <main class="workspace">
+        <section class="board-panel">
+          <div class="panel-title-row">
+            <h2>任务列表</h2>
+            <span id="boardUpdatedAt" class="muted-meta"></span>
+          </div>
+          <div id="taskBoard" class="task-board"></div>
+        </section>
+
+        <aside class="detail-panel">
+          <div id="taskDetailEmpty" class="detail-empty">
+            选择一本书后，这里会显示阶段状态、单独控制按钮、结构化日志和异常摘要。
+          </div>
+          <div id="taskDetail" class="detail-content hidden">
+            <div class="detail-header">
+              <div>
+                <p id="detailTaskPath" class="muted-meta"></p>
+                <h2 id="detailTaskTitle"></h2>
+              </div>
+              <div id="detailStatusPills" class="pill-row"></div>
+            </div>
+
+            <div class="detail-card">
+              <h3>任务控制</h3>
+              <div class="action-grid">
+                <button id="runFullBtn" class="primary-button">运行全链路 1→5</button>
+                <div class="stage-action">
+                  <select id="fromStageSelect">
+                    <option value="stage1">stage1</option>
+                    <option value="stage2">stage2</option>
+                    <option value="stage3">stage3</option>
+                    <option value="stage4">stage4</option>
+                    <option value="stage5">stage5</option>
+                  </select>
+                  <button id="runFromStageBtn" class="ghost-button">从该阶段跑到 stage5</button>
+                </div>
+                <div class="stage-action">
+                  <select id="singleStageSelect">
+                    <option value="stage1">stage1</option>
+                    <option value="stage2">stage2</option>
+                    <option value="stage3">stage3</option>
+                    <option value="stage4">stage4</option>
+                    <option value="stage5">stage5</option>
+                  </select>
+                  <button id="runStageOnlyBtn" class="ghost-button">只跑单阶段</button>
+                </div>
+              </div>
+              <div class="continue-row">
+                <button id="continueAutoBtn" class="accent-button">继续自动执行</button>
+                <p id="continueAutoHint" class="muted-meta"></p>
+              </div>
+            </div>
+
+            <div class="detail-card">
+              <h3>阶段状态</h3>
+              <div id="stageCards" class="stage-grid"></div>
+              <div id="stageFocusPanel" class="stage-focus-panel hidden"></div>
+            </div>
+
+            <div class="detail-card">
+              <h3>异常摘要</h3>
+              <div id="exceptionReport" class="exception-report"></div>
+            </div>
+
+            <div class="detail-card">
+              <h3>结构化日志</h3>
+              <div id="taskLogTimeline" class="log-timeline"></div>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>
