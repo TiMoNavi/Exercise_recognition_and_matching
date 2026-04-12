@@ -37,6 +37,7 @@ def run_pipeline(
     book_names: Iterable[str] | None = None,
     max_question_pages: int | None = None,
     max_answer_pages: int | None = None,
+    answer_two_pass_mode: bool = True,
 ) -> dict[str, Any]:
     source_root = source_root.resolve()
     workspace_root = workspace_root.resolve()
@@ -149,6 +150,7 @@ def run_pipeline(
             resume=resume,
             max_question_pages=max_question_pages,
             max_answer_pages=max_answer_pages,
+            answer_two_pass_mode=answer_two_pass_mode,
             mode="all",
         )
         book_result["stage3"] = stage3_summary

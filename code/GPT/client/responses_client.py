@@ -13,13 +13,15 @@ from common.settings import ProviderSettings
 from .request_builder import build_structured_payload
 from .response_parser import extract_error_text_from_response, parse_structured_output
 
-RETRYABLE_HTTP_STATUS_CODES = {524}
+RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504, 524}
 MAX_RETRYABLE_STATUS_RETRIES = 2
 RETRYABLE_STATUS_BACKOFF_SECONDS = (2.0, 5.0)
 MAX_TIMEOUT_RETRIES = 2
 TIMEOUT_RETRY_BACKOFF_SECONDS = (1.0, 3.0)
+MAX_TRANSIENT_HTTP_ERROR_RETRIES = 2
+TRANSIENT_HTTP_ERROR_BACKOFF_SECONDS = (1.0, 3.0)
 TIMEOUT_SCALE_FACTOR = 1.35
-MAX_ATTEMPT_TIMEOUT_SECONDS = 180.0
+ATTEMPT_TIMEOUT_CEILINGS_SECONDS = (240.0, 280.0, 320.0)
 
 
 class ResponsesAPIError(RuntimeError):
@@ -110,6 +112,7 @@ class ResponsesClient:
             attempt_timeout_seconds = _attempt_timeout_seconds(
                 self.settings.request_timeout_seconds,
                 attempt_count,
+                fixed_timeout_seconds=self.settings.fixed_attempt_timeout_seconds,
             )
             attempt_timeout_history.append(attempt_timeout_seconds)
             post_started = time.perf_counter()
@@ -152,6 +155,9 @@ class ResponsesClient:
                 raise ResponsesAPIError(f"Provider request failed: {exc}") from exc
             except httpx.HTTPError as exc:
                 http_post_seconds += time.perf_counter() - post_started
+                if _should_retry_http_error(exc, attempt_count):
+                    time.sleep(_transient_http_error_backoff_seconds(attempt_count))
+                    continue
                 self.last_call_metrics = {
                     "model": self.settings.model,
                     "base_url": self.settings.base_url,
@@ -349,10 +355,39 @@ def _timeout_retry_backoff_seconds(attempt_count: int) -> float:
     return float(TIMEOUT_RETRY_BACKOFF_SECONDS[index])
 
 
-def _attempt_timeout_seconds(base_timeout_seconds: float, attempt_count: int) -> float:
+def _transient_http_error_backoff_seconds(attempt_count: int) -> float:
+    index = max(0, min(len(TRANSIENT_HTTP_ERROR_BACKOFF_SECONDS) - 1, attempt_count - 1))
+    return float(TRANSIENT_HTTP_ERROR_BACKOFF_SECONDS[index])
+
+
+def _should_retry_http_error(exc: httpx.HTTPError, attempt_count: int) -> bool:
+    if attempt_count > MAX_TRANSIENT_HTTP_ERROR_RETRIES:
+        return False
+    return isinstance(
+        exc,
+        (
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.ConnectError,
+            httpx.ProxyError,
+            httpx.CloseError,
+        ),
+    )
+
+
+def _attempt_timeout_seconds(
+    base_timeout_seconds: float,
+    attempt_count: int,
+    *,
+    fixed_timeout_seconds: float | None = None,
+) -> float:
+    if fixed_timeout_seconds is not None:
+        return max(1.0, float(fixed_timeout_seconds))
     base = max(1.0, float(base_timeout_seconds))
     scaled = base * (TIMEOUT_SCALE_FACTOR ** max(0, attempt_count - 1))
-    return min(MAX_ATTEMPT_TIMEOUT_SECONDS, scaled)
+    index = max(0, min(len(ATTEMPT_TIMEOUT_CEILINGS_SECONDS) - 1, attempt_count - 1))
+    return min(ATTEMPT_TIMEOUT_CEILINGS_SECONDS[index], scaled)
 
 
 def _parse_success_payload(response: httpx.Response) -> Any:

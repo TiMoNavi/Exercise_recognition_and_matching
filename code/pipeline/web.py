@@ -39,6 +39,7 @@ class BulkTaskRunRequest(BaseModel):
     resume: bool = True
     max_question_pages: int | None = None
     max_answer_pages: int | None = None
+    answer_two_pass_mode: bool = True
 
 
 class TaskRunRequest(BaseModel):
@@ -57,6 +58,7 @@ class TaskRunRequest(BaseModel):
     resume: bool = True
     max_question_pages: int | None = None
     max_answer_pages: int | None = None
+    answer_two_pass_mode: bool = True
 
 
 class RuntimeSettingsRequest(BaseModel):
@@ -69,6 +71,12 @@ class TaskStageActionRequest(BaseModel):
     source_root: str = "source_file"
     workspace_root: str = "workspace"
     stage: str
+
+
+class TaskTimeoutAutoContinueRequest(BaseModel):
+    source_root: str = "source_file"
+    workspace_root: str = "workspace"
+    enabled: bool = False
 
 
 if UI_ROOT.exists():
@@ -107,6 +115,30 @@ def update_runtime_settings(payload: RuntimeSettingsRequest) -> dict[str, object
     return task_manager.get_board(source_root=Path(payload.source_root), workspace_root=Path(payload.workspace_root))
 
 
+@app.get("/api/tasks/events")
+async def board_events(
+    request: Request,
+    source_root: str = "source_file",
+    workspace_root: str = "workspace",
+    once: bool = False,
+) -> StreamingResponse:
+    async def event_stream():
+        last_payload = ""
+        while True:
+            if await request.is_disconnected():
+                return
+            payload = task_manager.get_board(source_root=Path(source_root), workspace_root=Path(workspace_root))
+            encoded = json.dumps(payload, ensure_ascii=False)
+            if encoded != last_payload:
+                last_payload = encoded
+                yield f"data: {encoded}\n\n"
+                if once:
+                    return
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
 @app.get("/api/tasks/{task_id}")
 def get_task_detail(task_id: str, source_root: str = "source_file", workspace_root: str = "workspace") -> dict[str, object]:
     try:
@@ -133,6 +165,7 @@ def run_task_bulk(payload: BulkTaskRunRequest) -> dict[str, object]:
             resume=payload.resume,
             max_question_pages=payload.max_question_pages,
             max_answer_pages=payload.max_answer_pages,
+            answer_two_pass_mode=payload.answer_two_pass_mode,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -158,6 +191,7 @@ def run_single_task(task_id: str, payload: TaskRunRequest) -> dict[str, object]:
             resume=payload.resume,
             max_question_pages=payload.max_question_pages,
             max_answer_pages=payload.max_answer_pages,
+            answer_two_pass_mode=payload.answer_two_pass_mode,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -182,6 +216,22 @@ def continue_single_task(task_id: str, payload: TaskRunRequest) -> dict[str, obj
             strip_pages=payload.strip_pages,
             max_question_pages=payload.max_question_pages,
             max_answer_pages=payload.max_answer_pages,
+            answer_two_pass_mode=payload.answer_two_pass_mode,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/tasks/{task_id}/timeout-auto-continue")
+def update_task_timeout_auto_continue(task_id: str, payload: TaskTimeoutAutoContinueRequest) -> dict[str, object]:
+    try:
+        return task_manager.set_task_timeout_auto_continue(
+            task_id=task_id,
+            source_root=Path(payload.source_root),
+            workspace_root=Path(payload.workspace_root),
+            enabled=payload.enabled,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -217,30 +267,6 @@ def stop_task_stage(task_id: str, payload: TaskStageActionRequest) -> dict[str, 
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@app.get("/api/tasks/events")
-async def board_events(
-    request: Request,
-    source_root: str = "source_file",
-    workspace_root: str = "workspace",
-    once: bool = False,
-) -> StreamingResponse:
-    async def event_stream():
-        last_payload = ""
-        while True:
-            if await request.is_disconnected():
-                return
-            payload = task_manager.get_board(source_root=Path(source_root), workspace_root=Path(workspace_root))
-            encoded = json.dumps(payload, ensure_ascii=False)
-            if encoded != last_payload:
-                last_payload = encoded
-                yield f"data: {encoded}\n\n"
-                if once:
-                    return
-            await asyncio.sleep(1.0)
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @app.get("/api/tasks/{task_id}/events")

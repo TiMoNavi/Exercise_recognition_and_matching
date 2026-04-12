@@ -19,6 +19,7 @@ class ProviderSettings(BaseModel):
     base_url: str = Field(default="http://127.0.0.1:8317/v1")
     api_key: str
     request_timeout_seconds: float = Field(default=90.0)
+    fixed_attempt_timeout_seconds: float | None = Field(default=None)
     reasoning_effort: str = Field(default="high")
     max_output_tokens: int = Field(default=1800)
     disable_response_storage: bool = Field(default=True)

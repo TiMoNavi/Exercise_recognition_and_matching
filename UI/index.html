@@ -86,6 +86,10 @@
             <span>resume</span>
           </label>
           <label class="toggle">
+            <input id="answerTwoPassModeInput" type="checkbox" checked />
+            <span>answer_two_pass_mode</span>
+          </label>
+          <label class="toggle">
             <input id="moveCataloguePagesInput" type="checkbox" checked />
             <span>move_catalogue_pages</span>
           </label>
@@ -100,6 +104,7 @@
         <div id="stage0SummaryCard" class="summary-card"></div>
         <div id="boardCounts" class="summary-card summary-wide"></div>
         <div class="summary-card summary-actions">
+          <button id="runAllSelectableBtn" class="primary-button" disabled>全选当前批次并执行 1→5</button>
           <button id="runSelectedBtn" class="accent-button">运行选中任务 1→5</button>
           <div id="selectionInfo" class="selection-info">未选择任务</div>
         </div>
@@ -156,6 +161,13 @@
                 <button id="continueAutoBtn" class="accent-button">继续自动执行</button>
                 <p id="continueAutoHint" class="muted-meta"></p>
               </div>
+              <div class="detail-inline-toggle">
+                <label for="timeoutAutoContinueInput" class="detail-inline-toggle-label">
+                  <input id="timeoutAutoContinueInput" type="checkbox" />
+                  <span>超时中断后 5 分钟自动继续执行</span>
+                </label>
+              </div>
+              <p id="timeoutAutoContinueHint" class="muted-meta"></p>
             </div>
 
             <div class="detail-card">

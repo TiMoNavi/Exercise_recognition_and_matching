@@ -22,6 +22,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--model", type=str, default="gpt-5.4")
     parser.add_argument("--reasoning-effort", type=str, default="high")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--answer-two-pass-mode", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--mode", type=str, choices=["all", "question", "answer", "finalize"], default="all")
     parser.add_argument("--max-question-pages", type=int, default=None)
     parser.add_argument("--max-answer-pages", type=int, default=None)
@@ -40,6 +41,7 @@ def main() -> None:
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         resume=args.resume,
+        answer_two_pass_mode=args.answer_two_pass_mode,
         mode=args.mode,
         max_question_pages=args.max_question_pages,
         max_answer_pages=args.max_answer_pages,

@@ -19,37 +19,51 @@ IMAGE_RE = re.compile(r"!\[(.*?)\]\((.*?)\)")
 def run_stage5(*, output_dir: Path) -> dict[str, object]:
     started_at = _utc_now_iso()
     context = _build_context(output_dir.resolve())
-    raw_pairs = read_json(context.matched_pairs_path)
-    if not isinstance(raw_pairs, list):
-        raise RuntimeError("matched_pairs.json does not contain a valid list payload.")
+    copied_transcription_items = _copy_full_transcription_assets(context=context)
 
-    document_cache: dict[str, object] = {}
-    copied_images: dict[str, str] = {}
+    export_mode = "stage3_only"
     exported_pairs: list[dict[str, Any]] = []
+    aggregated_json_path: str | None = None
+    preview_path: str | None = None
 
-    for raw_pair in sorted(raw_pairs, key=_pair_sort_key):
-        if not isinstance(raw_pair, dict):
-            continue
-        exported_pairs.append(
-            _build_export_pair(
-                raw_pair=raw_pair,
-                context=context,
-                document_cache=document_cache,
-                copied_images=copied_images,
+    if _has_complete_stage4_inputs(context):
+        raw_pairs = read_json(context.matched_pairs_path)
+        if not isinstance(raw_pairs, list):
+            raise RuntimeError("matched_pairs.json does not contain a valid list payload.")
+
+        document_cache: dict[str, object] = {}
+        copied_images: dict[str, str] = {}
+        for raw_pair in sorted(raw_pairs, key=_pair_sort_key):
+            if not isinstance(raw_pair, dict):
+                continue
+            exported_pairs.append(
+                _build_export_pair(
+                    raw_pair=raw_pair,
+                    context=context,
+                    document_cache=document_cache,
+                    copied_images=copied_images,
+                )
             )
-        )
 
-    payload = build_export_payload(book_name=context.book_name, pairs=exported_pairs)
-    preview_text = render_preview(book_name=context.book_name, pairs=exported_pairs)
+        payload = build_export_payload(book_name=context.book_name, pairs=exported_pairs)
+        preview_text = render_preview(book_name=context.book_name, pairs=exported_pairs)
 
-    atomic_write_json(context.aggregated_json_path, payload)
-    atomic_write_text(context.preview_path, preview_text)
+        atomic_write_json(context.aggregated_json_path, payload)
+        atomic_write_text(context.preview_path, preview_text)
+        aggregated_json_path = str(context.aggregated_json_path)
+        preview_path = str(context.preview_path)
+        export_mode = "full"
+
     summary = {
         "status": "completed",
+        "export_mode": export_mode,
         "output_dir": str(context.result_dir),
         "record_path": str(context.record_path),
-        "aggregated_json_path": str(context.aggregated_json_path),
-        "preview_path": str(context.preview_path),
+        "aggregated_json_path": aggregated_json_path,
+        "preview_path": preview_path,
+        "full_transcription_dir": str(context.full_transcription_dir),
+        "full_transcription_item_count": len(copied_transcription_items),
+        "full_transcription_items": copied_transcription_items,
         "pair_count": len(exported_pairs),
     }
     atomic_write_json(
@@ -71,16 +85,6 @@ def _build_context(output_dir: Path) -> Stage5Context:
 
     match_dir = output_dir.parent / "05_match"
     source_snapshot_dir = match_dir / "source_snapshot"
-    matched_pairs_path = match_dir / "matched_pairs.json"
-
-    if not match_dir.exists():
-        raise FileNotFoundError(f"Missing 05_match directory under {output_dir.parent}")
-    if not matched_pairs_path.exists():
-        raise FileNotFoundError(f"Missing matched_pairs.json under {match_dir}")
-    if not source_snapshot_dir.exists():
-        raise FileNotFoundError(f"Missing source_snapshot directory under {match_dir}")
-    if not (match_dir / "source_snapshot_manifest.json").exists():
-        raise FileNotFoundError(f"Missing source_snapshot_manifest.json under {match_dir}")
 
     return Stage5Context(
         output_dir=output_dir,
@@ -310,6 +314,39 @@ def _canonical_image_relpath(raw_relpath: str) -> str:
     if not normalized.startswith("03_transcription/figures/"):
         raise RuntimeError(f"Unsupported stage5 image path outside 03_transcription/figures: {raw_relpath}")
     return normalized
+
+
+def _has_complete_stage4_inputs(context: Stage5Context) -> bool:
+    return (
+        context.match_dir.exists()
+        and context.matched_pairs_path.exists()
+        and context.source_snapshot_dir.exists()
+        and context.source_snapshot_manifest_path.exists()
+    )
+
+
+def _copy_full_transcription_assets(*, context: Stage5Context) -> list[str]:
+    copied_relpaths: list[str] = []
+    destination_root = context.full_transcription_dir
+    destination_root.mkdir(parents=True, exist_ok=True)
+
+    copied_sources: set[Path] = set()
+    for pattern in ("*_习题_完整转录.md", "*_答案_完整转录.md", "*_目录文档骨架.md"):
+        for source_path in sorted(context.output_dir.glob(pattern)):
+            if not source_path.is_file() or source_path in copied_sources:
+                continue
+            copied_sources.add(source_path)
+            destination_path = destination_root / source_path.name
+            shutil.copy2(source_path, destination_path)
+            copied_relpaths.append(destination_path.relative_to(context.result_dir).as_posix())
+
+    figures_source_dir = context.output_dir / "figures"
+    if figures_source_dir.exists():
+        destination_figures_dir = destination_root / "figures"
+        shutil.copytree(figures_source_dir, destination_figures_dir, dirs_exist_ok=True)
+        copied_relpaths.append(destination_figures_dir.relative_to(context.result_dir).as_posix())
+
+    return copied_relpaths
 
 
 def _trim_blank_edges(lines: list[str]) -> str:

@@ -29,7 +29,7 @@ from stage3.stop import StopChecker, Stage3StopRequested, raise_if_stop_requeste
 
 QUESTION_SLOT_MODE = "leaf_breadcrumb_v1"
 STAGE3_MODES = {"all", "question", "answer", "finalize"}
-TRANSCRIPTION_REQUEST_TIMEOUT_SECONDS = 300.0
+TRANSCRIPTION_REQUEST_TIMEOUT_SECONDS = 320.0
 
 
 def _build_model_client_factory(
@@ -38,6 +38,7 @@ def _build_model_client_factory(
     model: str,
     reasoning_effort: str,
     request_timeout_seconds: float | None = None,
+    fixed_attempt_timeout_seconds: float | None = None,
 ) -> Callable[[], StructuredModelClient]:
     def factory() -> StructuredModelClient:
         settings = load_settings(profile_name=provider_profile)
@@ -45,6 +46,8 @@ def _build_model_client_factory(
         settings.reasoning_effort = reasoning_effort
         if request_timeout_seconds is not None:
             settings.request_timeout_seconds = max(settings.request_timeout_seconds, float(request_timeout_seconds))
+        if fixed_attempt_timeout_seconds is not None:
+            settings.fixed_attempt_timeout_seconds = max(1.0, float(fixed_attempt_timeout_seconds))
         return ResponsesClient(settings)
 
     return factory
@@ -63,6 +66,7 @@ def process_explicit_inputs(
     resume: bool = True,
     max_question_pages: int | None = None,
     max_answer_pages: int | None = None,
+    answer_two_pass_mode: bool = True,
     mode: str = "all",
     model_client_factory: Callable[[], StructuredModelClient] | None = None,
     should_stop: StopChecker = None,
@@ -87,6 +91,7 @@ def process_explicit_inputs(
         "max_question_pages": max_question_pages,
         "max_answer_pages": max_answer_pages,
         "question_slot_mode": QUESTION_SLOT_MODE,
+        "answer_two_pass_mode": bool(answer_two_pass_mode),
     }
     output_dir = output_root / book_name / "03_transcription"
 
@@ -145,6 +150,7 @@ def process_explicit_inputs(
             model=model,
             reasoning_effort=reasoning_effort,
             request_timeout_seconds=TRANSCRIPTION_REQUEST_TIMEOUT_SECONDS,
+            fixed_attempt_timeout_seconds=TRANSCRIPTION_REQUEST_TIMEOUT_SECONDS,
         )
     placement_model_client_factory = None
     if normalized_mode != "finalize":
@@ -153,6 +159,7 @@ def process_explicit_inputs(
             model=model,
             reasoning_effort="high",
             request_timeout_seconds=PLACEMENT_REVIEW_TIMEOUT_SECONDS,
+            fixed_attempt_timeout_seconds=PLACEMENT_REVIEW_TIMEOUT_SECONDS,
         )
 
     if normalized_mode == "all":
@@ -165,6 +172,7 @@ def process_explicit_inputs(
             provider_profile=provider_profile,
             max_question_pages=max_question_pages,
             max_answer_pages=max_answer_pages,
+            answer_two_pass_mode=answer_two_pass_mode,
             run_signature=run_signature,
             model_client_factory=model_client_factory,
             placement_model_client_factory=placement_model_client_factory,
@@ -180,6 +188,7 @@ def process_explicit_inputs(
             provider_profile=provider_profile,
             max_question_pages=max_question_pages,
             max_answer_pages=max_answer_pages,
+            answer_two_pass_mode=answer_two_pass_mode,
             run_signature=run_signature,
             model_client_factory=model_client_factory,
             placement_model_client_factory=placement_model_client_factory,
@@ -195,6 +204,7 @@ def process_explicit_inputs(
             provider_profile=provider_profile,
             max_question_pages=max_question_pages,
             max_answer_pages=max_answer_pages,
+            answer_two_pass_mode=answer_two_pass_mode,
             run_signature=run_signature,
             model_client_factory=model_client_factory,
             placement_model_client_factory=placement_model_client_factory,
@@ -209,6 +219,7 @@ def process_explicit_inputs(
         provider_profile=provider_profile,
         max_question_pages=max_question_pages,
         max_answer_pages=max_answer_pages,
+        answer_two_pass_mode=answer_two_pass_mode,
         run_signature=run_signature,
         should_stop=should_stop,
     )
@@ -224,6 +235,7 @@ def _run_all_mode(
     provider_profile: str | None,
     max_question_pages: int | None,
     max_answer_pages: int | None,
+    answer_two_pass_mode: bool,
     run_signature: dict[str, object],
     model_client_factory: Callable[[], StructuredModelClient] | None,
     placement_model_client_factory: Callable[[], StructuredModelClient] | None,
@@ -272,6 +284,7 @@ def _run_all_mode(
             document_title=parsed_skeleton.document_title,
             model_client=answer_model_client,
             placement_model_client_factory=placement_model_client_factory,
+            two_pass_mode=answer_two_pass_mode,
             should_stop=should_stop,
         )
         raise_if_stop_requested(should_stop, location="before finalize")
@@ -307,6 +320,7 @@ def _run_question_mode(
     provider_profile: str | None,
     max_question_pages: int | None,
     max_answer_pages: int | None,
+    answer_two_pass_mode: bool,
     run_signature: dict[str, object],
     model_client_factory: Callable[[], StructuredModelClient] | None,
     placement_model_client_factory: Callable[[], StructuredModelClient] | None,
@@ -368,6 +382,7 @@ def _run_answer_mode(
     provider_profile: str | None,
     max_question_pages: int | None,
     max_answer_pages: int | None,
+    answer_two_pass_mode: bool,
     run_signature: dict[str, object],
     model_client_factory: Callable[[], StructuredModelClient] | None,
     placement_model_client_factory: Callable[[], StructuredModelClient] | None,
@@ -401,6 +416,7 @@ def _run_answer_mode(
             document_title=parsed_skeleton.document_title,
             model_client=model_client,
             placement_model_client_factory=placement_model_client_factory,
+            two_pass_mode=answer_two_pass_mode,
             should_stop=should_stop,
         )
         summary = _build_answer_mode_summary(context, record, answer_checkpoint)
@@ -427,9 +443,11 @@ def _run_finalize_mode(
     provider_profile: str | None,
     max_question_pages: int | None,
     max_answer_pages: int | None,
+    answer_two_pass_mode: bool,
     run_signature: dict[str, object],
     should_stop: StopChecker,
 ) -> dict[str, object]:
+    del answer_two_pass_mode
     context: Stage3Context | None = None
     record: Stage3RunRecord | None = None
     try:
@@ -572,7 +590,9 @@ def _write_performance_artifacts(context: Stage3Context | None, *, mode: str) ->
 def _load_completed_summary(record_path: Path, run_signature: dict[str, object]) -> dict[str, object] | None:
     if not record_path.exists():
         return None
-    payload = read_json(record_path)
+    payload = load_json_if_exists(record_path)
+    if payload is None:
+        return None
     assert_signature_matches(payload.get("run_signature"), run_signature, label="Existing stage3 record")
     status = str(payload.get("overall_status", "")).strip().lower()
     if status not in {"completed", "completed_with_warning"}:

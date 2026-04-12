@@ -89,6 +89,24 @@ class FakeResponsesClient:
                 "warnings": [],
             }
 
+        if task_name == "stage3_transcribe_answer_page_body":
+            page_index = int(metadata.get("page_index", 0) or 0)
+            page_name = str(metadata.get("current_page_name", "")).strip() or f"page_{page_index:04d}.png"
+            return {
+                "markdown_increment": f"- synthetic answer transcript for {page_name}",
+                "carryover_tail": f"synthetic answer tail for {page_name}",
+                "warnings": [],
+            }
+
+        if task_name == "stage3_review_answer_window":
+            page_index = int(metadata.get("page_index", 0) or 0)
+            page_name = str(metadata.get("current_page_name", "")).strip() or f"page_{page_index:04d}.png"
+            return {
+                "carryover_tail": f"synthetic answer tail for {page_name}",
+                "figure_anchors": [],
+                "warnings": [],
+            }
+
         if task_name == "stage3_review_figure_placement":
             figure_ids = re.findall(r"figure_id=([A-Za-z0-9_]+)", prompt_text)
             return {
@@ -511,6 +529,7 @@ def _fake_stage4_locate_answer_unit(metadata: Mapping[str, Any]) -> dict[str, An
     if not candidate_starts:
         return {
             "decision": "at_end" if is_end_of_document else "need_more_answer_context",
+            "block_kind": "unknown",
             "candidate": None,
             "consumed_range": None,
             "reason": "no answer label found in window",
@@ -522,6 +541,7 @@ def _fake_stage4_locate_answer_unit(metadata: Mapping[str, Any]) -> dict[str, An
     if next_idx is None and not is_end_of_document:
         return {
             "decision": "need_more_answer_context",
+            "block_kind": "unknown",
             "candidate": None,
             "consumed_range": None,
             "reason": "need another answer label to stabilize current boundary",
@@ -545,6 +565,7 @@ def _fake_stage4_locate_answer_unit(metadata: Mapping[str, Any]) -> dict[str, An
     end_line = int(candidate_lines[-1].get("line_no", start_line) or start_line)
     return {
         "decision": "candidate_ready",
+        "block_kind": "matchable_answer_unit",
         "candidate": {
             "raw_label": raw_label,
             "answer_excerpt": answer_excerpt,

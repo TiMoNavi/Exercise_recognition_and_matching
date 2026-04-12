@@ -26,14 +26,17 @@ code/GPT/config/providers.toml
 # Inputs / generated artifacts
 source_file/*
 !source_file/.gitkeep
+source_file[0-9]*/
 
 workspace/*
 !workspace/.gitkeep
 
 workspace_test*/
 demo_workspace/
+deliverables/
 result/*
 !result/.gitkeep
+*.7z
 
 tmp/
 tmp_*/
@@ -41,4 +44,3 @@ tmp_*/
 # Ad-hoc debug / smoke outputs
 tmp_crop_validate_*/
 tmp_stage4_smoke/
-

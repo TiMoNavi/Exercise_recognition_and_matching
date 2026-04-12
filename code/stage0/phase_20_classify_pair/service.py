@@ -510,6 +510,9 @@ def _analyze_unit_locally(prepared: PreparedUnit) -> LocalUnitAnalysis:
     elif explicit_question_paths and explicit_answer_paths:
         hinted_role = DocRole.QUESTION_AND_ANSWER
         reason = "Directory or unit names already contain explicit question-side and answer-side PDFs."
+    elif prepared.unit_type == "directory" and explicit_answer_paths and explicit_unknown_paths:
+        hinted_role = DocRole.QUESTION_AND_ANSWER
+        reason = "Directory contains explicit answer-side PDFs plus unlabeled main-book PDFs."
     elif explicit_answer_paths and not explicit_question_paths and not explicit_unknown_paths:
         hinted_role = DocRole.ANSWER
         reason = "Filename/text hints explicitly indicate answer-side material."

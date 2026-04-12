@@ -67,6 +67,11 @@ def _build_stage5_fixture(
     answer_snapshot_path = snapshot_dir / answer_md_name
     question_snapshot_path.write_text(question_markdown, encoding="utf-8")
     answer_snapshot_path.write_text(answer_markdown, encoding="utf-8")
+
+    (output_dir / f"{book_name}_习题_完整转录.md").write_text(question_markdown, encoding="utf-8")
+    (output_dir / f"{book_name}_答案_完整转录.md").write_text(answer_markdown, encoding="utf-8")
+    (output_dir / f"{book_name}_习题_目录文档骨架.md").write_text("# DemoBook Skeleton\n", encoding="utf-8")
+
     _write_json(
         match_dir / "source_snapshot_manifest.json",
         {
@@ -120,18 +125,28 @@ def test_stage5_exports_full_markdown_and_copies_images(tmp_path: Path) -> None:
     summary = run_stage5(output_dir=output_dir)
 
     result_dir = output_dir.parents[2] / "result" / "DemoBook"
-    aggregated_json_path = result_dir / "DemoBook-习题合集.json"
-    preview_path = result_dir / "DemoBook-md预览.md"
+    aggregated_json_path = Path(str(summary["aggregated_json_path"]))
+    preview_path = Path(str(summary["preview_path"]))
+    full_transcription_dir = result_dir / "整本书转录"
     payload = json.loads(aggregated_json_path.read_text(encoding="utf-8"))
     preview = preview_path.read_text(encoding="utf-8")
     exported_pair = payload["pairs"][0]
 
     assert summary["status"] == "completed"
+    assert summary["export_mode"] == "full"
     assert summary["pair_count"] == 1
     assert summary["output_dir"] == str(result_dir)
     assert summary["record_path"] == str(result_dir / "stage5_record.json")
     assert summary["aggregated_json_path"] == str(aggregated_json_path)
     assert summary["preview_path"] == str(preview_path)
+    assert summary["full_transcription_dir"] == str(full_transcription_dir)
+    assert summary["full_transcription_item_count"] == 4
+    assert sorted(summary["full_transcription_items"]) == [
+        "整本书转录/DemoBook_习题_完整转录.md",
+        "整本书转录/DemoBook_习题_目录文档骨架.md",
+        "整本书转录/DemoBook_答案_完整转录.md",
+        "整本书转录/figures",
+    ]
 
     assert payload["book_name"] == "DemoBook"
     assert payload["pair_count"] == 1
@@ -147,6 +162,11 @@ def test_stage5_exports_full_markdown_and_copies_images(tmp_path: Path) -> None:
 
     assert (result_dir / "images" / "question" / "page_0001_0001.png").read_bytes() == b"question-image"
     assert (result_dir / "images" / "answer" / "page_0101_0001.png").read_bytes() == b"answer-image"
+    assert (full_transcription_dir / "DemoBook_习题_完整转录.md").read_text(encoding="utf-8").startswith("# DemoBook")
+    assert (full_transcription_dir / "DemoBook_答案_完整转录.md").read_text(encoding="utf-8").startswith("# DemoBook Answers")
+    assert (full_transcription_dir / "DemoBook_习题_目录文档骨架.md").read_text(encoding="utf-8") == "# DemoBook Skeleton\n"
+    assert (full_transcription_dir / "figures" / "question" / "page_0001_0001.png").read_bytes() == b"question-image"
+    assert (full_transcription_dir / "figures" / "answer" / "page_0101_0001.png").read_bytes() == b"answer-image"
 
     assert "# DemoBook" in preview
     assert "## 1. 1 A" in preview
@@ -160,10 +180,10 @@ def test_stage5_exports_full_markdown_and_copies_images(tmp_path: Path) -> None:
 def test_stage5_uses_snapshot_ranges_not_stage4_excerpts(tmp_path: Path) -> None:
     output_dir, _ = _build_stage5_fixture(tmp_path)
 
-    run_stage5(output_dir=output_dir)
+    summary = run_stage5(output_dir=output_dir)
 
-    result_path = output_dir.parents[2] / "result" / "DemoBook" / "DemoBook-习题合集.json"
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    aggregated_json_path = Path(str(summary["aggregated_json_path"]))
+    payload = json.loads(aggregated_json_path.read_text(encoding="utf-8"))
     pair = payload["pairs"][0]
 
     assert pair["question"]["markdown"] != "**1**"
@@ -177,28 +197,27 @@ def test_stage5_empty_pairs_still_writes_outputs(tmp_path: Path) -> None:
 
     summary = run_stage5(output_dir=output_dir)
 
-    result_dir = output_dir.parents[2] / "result" / "DemoBook"
-    payload = json.loads((result_dir / "DemoBook-习题合集.json").read_text(encoding="utf-8"))
-    preview = (result_dir / "DemoBook-md预览.md").read_text(encoding="utf-8")
+    payload = json.loads(Path(str(summary["aggregated_json_path"])).read_text(encoding="utf-8"))
+    preview = Path(str(summary["preview_path"])).read_text(encoding="utf-8")
 
     assert summary["pair_count"] == 0
+    assert summary["export_mode"] == "full"
     assert payload == {"book_name": "DemoBook", "pair_count": 0, "pairs": []}
     assert "# DemoBook" in preview
     assert "0" in preview
 
 
 @pytest.mark.parametrize(
-    ("missing_path", "expected_message"),
+    "missing_path",
     [
-        ("matched_pairs.json", "Missing matched_pairs.json"),
-        ("source_snapshot", "Missing source_snapshot directory"),
-        ("source_snapshot_manifest.json", "Missing source_snapshot_manifest.json"),
+        "matched_pairs.json",
+        "source_snapshot",
+        "source_snapshot_manifest.json",
     ],
 )
-def test_stage5_missing_stage4_inputs_raise_clear_errors(
+def test_stage5_missing_stage4_inputs_falls_back_to_stage3_only(
     tmp_path: Path,
     missing_path: str,
-    expected_message: str,
 ) -> None:
     output_dir, match_dir = _build_stage5_fixture(tmp_path)
 
@@ -211,5 +230,44 @@ def test_stage5_missing_stage4_inputs_raise_clear_errors(
     else:
         target.unlink()
 
-    with pytest.raises(FileNotFoundError, match=expected_message):
-        run_stage5(output_dir=output_dir)
+    summary = run_stage5(output_dir=output_dir)
+
+    result_dir = output_dir.parents[2] / "result" / "DemoBook"
+    full_transcription_dir = result_dir / "整本书转录"
+
+    assert summary["status"] == "completed"
+    assert summary["export_mode"] == "stage3_only"
+    assert summary["pair_count"] == 0
+    assert summary["aggregated_json_path"] is None
+    assert summary["preview_path"] is None
+    assert summary["full_transcription_dir"] == str(full_transcription_dir)
+    assert (full_transcription_dir / "DemoBook_习题_完整转录.md").exists()
+    assert (full_transcription_dir / "DemoBook_答案_完整转录.md").exists()
+    assert (full_transcription_dir / "DemoBook_习题_目录文档骨架.md").exists()
+    assert (full_transcription_dir / "figures" / "question" / "page_0001_0001.png").exists()
+    assert not any(path.name == "stage5_record.tmp" for path in result_dir.glob("*.tmp"))
+    assert not any(path.name.endswith(".md") and path.parent == result_dir for path in result_dir.glob("*.md"))
+    assert not any(
+        path.suffix == ".json" and path.name != "stage5_record.json"
+        for path in result_dir.glob("*.json")
+    )
+
+
+def test_stage5_without_match_dir_still_exports_stage3_only(tmp_path: Path) -> None:
+    output_dir, match_dir = _build_stage5_fixture(tmp_path)
+
+    for child in sorted(match_dir.rglob("*"), reverse=True):
+        if child.is_file():
+            child.unlink()
+        elif child.is_dir():
+            child.rmdir()
+    match_dir.rmdir()
+
+    summary = run_stage5(output_dir=output_dir)
+
+    result_dir = output_dir.parents[2] / "result" / "DemoBook"
+    assert summary["status"] == "completed"
+    assert summary["export_mode"] == "stage3_only"
+    assert summary["aggregated_json_path"] is None
+    assert summary["preview_path"] is None
+    assert (result_dir / "整本书转录" / "DemoBook_习题_完整转录.md").exists()

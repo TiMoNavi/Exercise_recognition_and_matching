@@ -314,6 +314,44 @@ def test_stage0_directory_with_explicit_question_and_answer_pdfs_archives_succes
     assert (source_root / "解题觉醒" / "解题觉醒_答案.pdf").exists()
 
 
+def test_stage0_directory_with_main_book_and_parse_book_archives_successfully(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    book_dir = source_root / "2026高考一遍过化学"
+    _make_pdf(book_dir / "2026高考一遍过化学.pdf", ["question 1", "question 2"])
+    _make_pdf(book_dir / "2026高考一遍过化学解析册.pdf", ["answer 1", "answer 2"])
+
+    process_source_root(
+        source_root,
+        workspace_root=workspace_root,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    assert (source_root / "2026高考一遍过化学" / "2026高考一遍过化学_习题.pdf").exists()
+    assert (source_root / "2026高考一遍过化学" / "2026高考一遍过化学_答案.pdf").exists()
+    assert not (source_root / "待人工确认" / "2026高考一遍过化学").exists()
+
+
+def test_stage0_directory_with_main_book_and_parse_book_is_not_demoted_to_answer_only(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    book_dir = source_root / "2026高考一遍过历史"
+    _make_pdf(book_dir / "2026高考一遍过历史.pdf", ["question 1", "question 2"])
+    _make_pdf(book_dir / "2026高考一遍过历史解析册.pdf", ["answer 1", "answer 2"])
+
+    process_source_root(
+        source_root,
+        workspace_root=workspace_root,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    record = json.loads((workspace_root / "source" / "stage0_record.json").read_text(encoding="utf-8"))
+    group = next(item for item in record["groups"] if item["canonical_name"] == "2026高考一遍过历史")
+    assert group["status"] == "completed"
+    assert len(group["question_and_answer_units"]) == 1
+    assert len(group["answer_units"]) == 0
+
+
 def test_stage0_pairs_main_book_with_answer_directory_by_fuzzy_alias(tmp_path: Path) -> None:
     source_root = tmp_path / "source"
     workspace_root = tmp_path / "workspace"

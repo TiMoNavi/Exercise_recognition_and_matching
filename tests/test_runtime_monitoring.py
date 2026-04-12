@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -12,7 +13,13 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from pipeline.manager import PipelineRunManager
-from pipeline.task_manager import TaskBoardManager, _build_continue_action, _resolve_current_stage, _resolve_display_status
+from pipeline.task_manager import (
+    TaskBoardManager,
+    _build_continue_action,
+    _normalize_runtime_for_display,
+    _resolve_current_stage,
+    _resolve_display_status,
+)
 from pipeline import web as pipeline_web
 from stage0.models import PdfSample, Stage0Context, Stage0RunRecord
 from stage0.phase_10_intake_convert import service as stage0_phase10_service
@@ -766,6 +773,60 @@ def test_task_board_manager_allows_from_stage2_without_existing_stage3_outputs(t
     assert stage_calls == ["stage2", "stage3", "stage4", "stage5"]
 
 
+def test_task_board_manager_allows_stage5_with_only_stage3_outputs(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    source_root.mkdir()
+    workspace_root.mkdir()
+
+    alpha_dir = source_root / "Alpha"
+    alpha_dir.mkdir()
+    (alpha_dir / "Alpha_question.pdf").write_text("q", encoding="utf-8")
+    (alpha_dir / "Alpha_answer.pdf").write_text("a", encoding="utf-8")
+
+    output_dir = workspace_root / "Alpha" / "03_transcription"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "Alpha_习题_完整转录.md").write_text("# q\n", encoding="utf-8")
+    (output_dir / "Alpha_答案_完整转录.md").write_text("# a\n", encoding="utf-8")
+    (output_dir / "Alpha_习题_目录文档骨架.md").write_text("# skeleton\n", encoding="utf-8")
+    (output_dir / "figures" / "question").mkdir(parents=True, exist_ok=True)
+    (output_dir / "figures" / "question" / "page_0001_0001.png").write_bytes(b"img")
+    write_json(
+        output_dir / "stage3_record.json",
+        {
+            "overall_status": "completed",
+            "summary": {
+                "output_dir": str(output_dir),
+                "question_markdown_path": str(output_dir / "Alpha_习题_完整转录.md"),
+                "answer_markdown_path": str(output_dir / "Alpha_答案_完整转录.md"),
+                "figure_assets_path": str(output_dir / "figure_assets.json"),
+            },
+            "warnings": [],
+            "phase_results": {},
+        },
+    )
+
+    manager = TaskBoardManager(max_parallel_tasks=1)
+    before = manager.get_task("Alpha", source_root=source_root, workspace_root=workspace_root)
+    assert before["stages"]["stage5"]["available"] is True
+
+    manager.run_task(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        action_mode="stage_only",
+        stage="stage5",
+    )
+
+    alpha = _wait_for_terminal_task(manager, "Alpha", source_root=source_root, workspace_root=workspace_root)
+    assert alpha["status"] == "completed"
+    assert alpha["runtime"]["stage5"]["status"] == "completed"
+    assert alpha["runtime"]["stage5"]["export_mode"] == "stage3_only"
+    expected_full_transcription_dir = tmp_path / "result" / "Alpha" / "整本书转录"
+    assert alpha["runtime"]["stage5"]["full_transcription_dir"] == str(expected_full_transcription_dir)
+    assert (expected_full_transcription_dir / "Alpha_习题_完整转录.md").exists()
+
+
 def test_task_board_manager_supports_stop_and_clear_stage_actions(tmp_path: Path, monkeypatch) -> None:
     source_root = tmp_path / "source"
     workspace_root = tmp_path / "workspace"
@@ -998,6 +1059,134 @@ def test_task_board_manager_stops_stage3_during_execution(tmp_path: Path, monkey
 
     alpha = _wait_for_terminal_task(manager, "Alpha", source_root=source_root, workspace_root=workspace_root)
     assert alpha["status"] == "stopped"
+
+
+def test_task_board_manager_stops_stage4_during_execution(tmp_path: Path, monkeypatch) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    source_root.mkdir()
+    workspace_root.mkdir()
+
+    alpha_dir = source_root / "Alpha"
+    alpha_dir.mkdir()
+    (alpha_dir / "Alpha_question.pdf").write_text("q", encoding="utf-8")
+    (alpha_dir / "Alpha_answer.pdf").write_text("a", encoding="utf-8")
+
+    book_root = workspace_root / "Alpha"
+    output_dir = book_root / "03_transcription"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    question_md = output_dir / "Alpha_question.md"
+    answer_md = output_dir / "Alpha_answer.md"
+    question_md.write_text("# question", encoding="utf-8")
+    answer_md.write_text("# answer", encoding="utf-8")
+
+    run_signature = {
+        "book_name": "Alpha",
+        "question_dir": str(book_root / "00_cut_raw_image" / "question_pages"),
+        "answer_dir": str(book_root / "00_cut_raw_image" / "answer_pages"),
+        "skeleton_md": str(book_root / "02_dictionary" / "skeleton.md"),
+    }
+    record_path = output_dir / "stage3_record.json"
+    write_json(
+        record_path,
+        {
+            "overall_status": "completed",
+            "run_signature": run_signature,
+            "summary": {
+                "status": "completed",
+                "output_dir": str(output_dir),
+                "record_path": str(record_path),
+                "question_markdown_path": str(question_md),
+                "answer_markdown_path": str(answer_md),
+                "figure_assets_path": str(output_dir / "figure_assets.json"),
+                "warning_count": 0,
+            },
+        },
+    )
+    write_json(output_dir / "question_checkpoint.json", {"run_signature": run_signature, "next_page_index": 1})
+    write_json(output_dir / "answer_checkpoint.json", {"run_signature": run_signature, "next_page_index": 1})
+    write_json(output_dir / "figure_assets.json", [])
+
+    stage4_started = threading.Event()
+
+    def fake_stage4(**kwargs):
+        should_stop = kwargs["should_stop"]
+        stage4_started.set()
+        match_dir = kwargs["output_dir"].parent / "05_match"
+        match_dir.mkdir(parents=True, exist_ok=True)
+        (match_dir / "source_snapshot").mkdir(parents=True, exist_ok=True)
+        checkpoint_path = match_dir / "match_checkpoint.json"
+        preview_path = match_dir / "matched_preview.md"
+        pairs_path = match_dir / "matched_pairs.json"
+        manifest_path = match_dir / "source_snapshot_manifest.json"
+        record_path = match_dir / "match_record.json"
+        preview_path.write_text("# preview", encoding="utf-8")
+        write_json(pairs_path, [])
+        write_json(manifest_path, {"stage3_run_signature": {"book_name": "Alpha"}})
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if should_stop():
+                write_json(
+                    record_path,
+                    {
+                        "stage3_run_signature": {"book_name": "Alpha"},
+                        "stage4_policy_version": "test",
+                        "prompt_versions": {},
+                        "state": {},
+                        "status": "stopped",
+                        "matches": [],
+                        "pending": [],
+                        "unresolved": [],
+                        "warnings": [],
+                    },
+                )
+                write_json(
+                    checkpoint_path,
+                    {
+                        "stage3_run_signature": {"book_name": "Alpha"},
+                        "stage4_policy_version": "test",
+                        "prompt_versions": {},
+                        "state": {},
+                        "finished": False,
+                    },
+                )
+                return {
+                    "status": "stopped",
+                    "record_path": str(record_path),
+                    "checkpoint_path": str(checkpoint_path),
+                    "matched_pairs_path": str(pairs_path),
+                    "matched_preview_path": str(preview_path),
+                    "source_snapshot_dir": str(match_dir / "source_snapshot"),
+                    "source_snapshot_manifest_path": str(manifest_path),
+                    "exact_count": 0,
+                    "probable_count": 0,
+                }
+            time.sleep(0.01)
+        raise AssertionError("stage4 stop request was not observed")
+
+    monkeypatch.setattr("pipeline.task_manager.run_stage4_match", fake_stage4)
+
+    manager = TaskBoardManager(max_parallel_tasks=1)
+    manager.run_task(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        action_mode="from_stage",
+        stage="stage4",
+    )
+
+    assert stage4_started.wait(timeout=1.0)
+    stop_payload = manager.request_stop_task_stage(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        stage="stage4",
+    )
+    assert stop_payload["current_action"]["stop_requested"] is True
+
+    alpha = _wait_for_terminal_task(manager, "Alpha", source_root=source_root, workspace_root=workspace_root)
+    assert alpha["status"] == "stopped"
+    assert alpha["runtime"]["stage4"]["status"] == "stopped"
 
 
 def test_task_board_manager_can_continue_from_stopped_stage3(tmp_path: Path, monkeypatch) -> None:
@@ -1322,6 +1511,7 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
             self.bulk_calls = 0
             self.task_calls: list[tuple[str, str, str | None]] = []
             self.continue_calls: list[str] = []
+            self.timeout_auto_continue_calls: list[tuple[str, bool]] = []
             self.clear_calls: list[tuple[str, str]] = []
             self.stop_calls: list[tuple[str, str]] = []
             self.runtime_settings_calls: list[int] = []
@@ -1361,6 +1551,7 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
                 "runtime": {},
                 "stages": {},
                 "events": [{"event_id": 1, "kind": "queued", "message": "queued"}],
+                "timeout_auto_continue": {"enabled": False, "scheduled": False, "scheduled_for": None, "delay_seconds": 300, "timeout_like": False, "reason": ""},
                 "exception_report": {"status": "running", "warnings": [], "stage_issues": []},
             }
 
@@ -1382,6 +1573,19 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
             self.continue_calls.append(task_id)
             return self.get_task(task_id)
 
+        def set_task_timeout_auto_continue(self, *, task_id: str, enabled: bool, **kwargs):
+            self.timeout_auto_continue_calls.append((task_id, enabled))
+            task = self.get_task(task_id)
+            task["timeout_auto_continue"] = {
+                "enabled": enabled,
+                "scheduled": False,
+                "scheduled_for": None,
+                "delay_seconds": 300,
+                "timeout_like": False,
+                "reason": "",
+            }
+            return task
+
         def request_stop_task_stage(self, *, task_id: str, stage: str, **kwargs):
             self.stop_calls.append((task_id, stage))
             return self.get_task(task_id)
@@ -1394,9 +1598,10 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
     assert client.get("/api/tasks").status_code == 200
     assert client.post("/api/runtime-settings", json={"task_parallelism": 5}).status_code == 200
     assert client.get("/api/tasks/Alpha").status_code == 200
-    assert client.post("/api/tasks/run-bulk", json={"task_ids": ["Alpha"], "max_parallel_tasks": 9}).status_code == 200
-    assert client.post("/api/tasks/Alpha/run", json={"mode": "from_stage", "stage": "stage3", "max_parallel_tasks": 9}).status_code == 200
-    assert client.post("/api/tasks/Alpha/continue", json={"max_parallel_tasks": 9}).status_code == 200
+    assert client.post("/api/tasks/run-bulk", json={"task_ids": ["Alpha"], "max_parallel_tasks": 9, "answer_two_pass_mode": True}).status_code == 200
+    assert client.post("/api/tasks/Alpha/run", json={"mode": "from_stage", "stage": "stage3", "max_parallel_tasks": 9, "answer_two_pass_mode": True}).status_code == 200
+    assert client.post("/api/tasks/Alpha/continue", json={"max_parallel_tasks": 9, "answer_two_pass_mode": True}).status_code == 200
+    assert client.post("/api/tasks/Alpha/timeout-auto-continue", json={"enabled": True}).status_code == 200
     assert client.post("/api/tasks/Alpha/clear-stage", json={"stage": "stage3"}).status_code == 200
     assert client.post("/api/tasks/Alpha/stop-stage", json={"stage": "stage3"}).status_code == 200
     assert dummy_manager.stage0_calls == 1
@@ -1405,10 +1610,13 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
     assert dummy_manager.runtime_settings_calls == [5]
     assert dummy_manager.task_calls == [("Alpha", "from_stage", "stage3")]
     assert dummy_manager.continue_calls == ["Alpha"]
+    assert dummy_manager.timeout_auto_continue_calls == [("Alpha", True)]
     assert dummy_manager.clear_calls == [("Alpha", "stage3")]
     assert dummy_manager.stop_calls == [("Alpha", "stage3")]
     assert "max_parallel_tasks" not in dummy_manager.bulk_kwargs[0]
     assert "max_parallel_tasks" not in dummy_manager.task_kwargs[0]
+    assert dummy_manager.bulk_kwargs[0]["answer_two_pass_mode"] is True
+    assert dummy_manager.task_kwargs[0]["answer_two_pass_mode"] is True
 
     with client.stream("GET", "/api/tasks/events?once=1") as response:
         assert response.status_code == 200
@@ -1419,6 +1627,158 @@ def test_web_api_exposes_task_endpoints(monkeypatch) -> None:
         assert response.status_code == 200
         first_chunk = next(response.iter_text())
         assert "queued" in first_chunk
+
+
+def test_task_board_manager_auto_continues_timeout_failed_task_after_delay(tmp_path: Path, monkeypatch) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    source_root.mkdir()
+    workspace_root.mkdir()
+
+    alpha_dir = source_root / "Alpha"
+    alpha_dir.mkdir()
+    (alpha_dir / "Alpha_question.pdf").write_text("q", encoding="utf-8")
+    (alpha_dir / "Alpha_answer.pdf").write_text("a", encoding="utf-8")
+
+    book_root = workspace_root / "Alpha"
+    raw_root = book_root / "00_cut_raw_image"
+    manifest_root = book_root / "01_manifest"
+    stage2_root = book_root / "02_dictionary"
+    question_dir = raw_root / f"Alpha_{DocKind.QUESTION.cn_suffix}"
+    answer_dir = raw_root / f"Alpha_{DocKind.ANSWER.cn_suffix}"
+    catalogue_dir = raw_root / "Alpha_\u76ee\u5f55"
+    question_dir.mkdir(parents=True, exist_ok=True)
+    answer_dir.mkdir(parents=True, exist_ok=True)
+    catalogue_dir.mkdir(parents=True, exist_ok=True)
+    (question_dir / "page_0001.png").write_text("q", encoding="utf-8")
+    (answer_dir / "page_0001.png").write_text("a", encoding="utf-8")
+    (catalogue_dir / "page_0001.png").write_text("catalogue", encoding="utf-8")
+
+    manifest_root.mkdir(parents=True, exist_ok=True)
+    write_json(
+        manifest_root / "stage1_manifest.json",
+        {
+            "book_name": "Alpha",
+            "status": "completed",
+            "docs": [
+                {"doc_kind": "question", "doc_dir": str(question_dir)},
+                {"doc_kind": "answer", "doc_dir": str(answer_dir)},
+            ],
+        },
+    )
+    write_json(
+        manifest_root / "stage1_record.json",
+        {
+            "status": "completed",
+            "record_path": str(manifest_root / "stage1_record.json"),
+            "doc_count": 2,
+            "completed_doc_count": 2,
+            "warning_count": 0,
+            "docs": {
+                "question": {"status": "completed"},
+                "answer": {"status": "completed"},
+            },
+        },
+    )
+
+    stage2_root.mkdir(parents=True, exist_ok=True)
+    skeleton_md = stage2_root / "skeleton.md"
+    skeleton_md.write_text("# skeleton", encoding="utf-8")
+    write_json(
+        stage2_root / "stage2_record.json",
+        {
+            "overall_status": "completed",
+            "warning_count": 0,
+            "summary": {
+                "status": "completed",
+                "output_dir": str(stage2_root),
+                "record_path": str(stage2_root / "stage2_record.json"),
+                "skeleton_markdown_path": str(skeleton_md),
+            },
+        },
+    )
+
+    stage3_calls: list[str] = []
+    stage3_kwargs: list[dict[str, object]] = []
+
+    def fake_stage3(**kwargs):
+        stage3_calls.append(f"stage3:{len(stage3_calls) + 1}")
+        stage3_kwargs.append(dict(kwargs))
+        if len(stage3_calls) == 1:
+            raise RuntimeError("Provider request failed: timed out")
+        output_dir = workspace_root / kwargs["book_name"] / "03_transcription"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        record_path = output_dir / "stage3_record.json"
+        question_md = output_dir / "Alpha_question.md"
+        answer_md = output_dir / "Alpha_answer.md"
+        question_md.write_text("# q", encoding="utf-8")
+        answer_md.write_text("# a", encoding="utf-8")
+        run_signature = {
+            "book_name": kwargs["book_name"],
+            "question_dir": str(kwargs["question_dir"]),
+            "answer_dir": str(kwargs["answer_dir"]),
+            "skeleton_md": str(kwargs["skeleton_md"]),
+        }
+        write_json(
+            record_path,
+            {
+                "overall_status": "completed",
+                "run_signature": run_signature,
+                "summary": {
+                    "status": "completed",
+                    "output_dir": str(output_dir),
+                    "record_path": str(record_path),
+                    "question_markdown_path": str(question_md),
+                    "answer_markdown_path": str(answer_md),
+                    "figure_assets_path": str(output_dir / "figure_assets.json"),
+                    "warning_count": 0,
+                },
+            },
+        )
+        write_json(output_dir / "question_checkpoint.json", {"run_signature": run_signature, "next_page_index": 1})
+        write_json(output_dir / "answer_checkpoint.json", {"run_signature": run_signature, "next_page_index": 1})
+        return {
+            "status": "completed",
+            "output_dir": str(output_dir),
+            "record_path": str(record_path),
+            "question_markdown_path": str(question_md),
+            "answer_markdown_path": str(answer_md),
+        }
+
+    monkeypatch.setattr("pipeline.task_manager.run_stage3_explicit_inputs", fake_stage3)
+    monkeypatch.setattr("pipeline.task_manager.AUTO_CONTINUE_DELAY_SECONDS", 0.01)
+
+    manager = TaskBoardManager(max_parallel_tasks=1)
+    manager.set_task_timeout_auto_continue(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        enabled=True,
+    )
+    manager.run_task(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        action_mode="stage_only",
+        stage="stage3",
+        answer_two_pass_mode=True,
+    )
+
+    deadline = time.time() + 5.0
+    completed_task = None
+    while time.time() < deadline:
+        task = manager.get_task("Alpha", source_root=source_root, workspace_root=workspace_root)
+        if task["status"] == "completed":
+            completed_task = task
+            break
+        time.sleep(0.05)
+
+    assert completed_task is not None
+    assert completed_task["runtime"]["stage3"]["status"] == "completed"
+    assert stage3_calls == ["stage3:1", "stage3:2"]
+    assert [kwargs["answer_two_pass_mode"] for kwargs in stage3_kwargs] == [True, True]
+    events = completed_task["events"]
+    assert any(event["kind"] == "timeout_auto_continue_triggered" for event in events)
 
 
 def _wait_for_terminal_run(manager: PipelineRunManager, run_id: str, timeout: float = 5.0) -> dict[str, object]:
@@ -1506,6 +1866,220 @@ def test_build_continue_action_ignores_stale_events_from_previous_runs() -> None
     assert action["available"] is True
     assert action["resume_stage"] == "stage4"
     assert action["chain"] == ["stage4", "stage5"]
+
+
+def test_build_continue_action_disabled_after_manual_stop_request() -> None:
+    runtime = {stage_name: {"status": "not_started"} for stage_name in ["stage1", "stage2", "stage3", "stage4", "stage5"]}
+    task_state = {
+        "status": "running",
+        "current_stage": "stage3",
+        "current_action": {
+            "mode": "continue_auto",
+            "requested_stage": "stage3",
+            "chain": ["stage3"],
+            "status": "running",
+            "requested_at": "2026-04-10T11:03:37+00:00",
+            "stop_requested": True,
+            "stop_stage": "stage3",
+            "stop_requested_at": "2026-04-10T11:08:26+00:00",
+        },
+    }
+    events = [
+        {
+            "at": "2026-04-10T11:08:26+00:00",
+            "kind": "stop_requested",
+            "stage": "stage3",
+            "message": "Stop requested for stage3.",
+            "details": {},
+        }
+    ]
+
+    action = _build_continue_action(
+        active_handle=None,
+        task_state=task_state,
+        runtime=runtime,
+        status="interrupted",
+        current_stage="stage3",
+        events=events,
+    )
+
+    assert action["available"] is False
+    assert action["resume_stage"] is None
+    assert "manual stop" in str(action["reason"]).lower()
+
+
+def test_resolve_display_status_treats_stale_manual_stop_as_stopped() -> None:
+    runtime = {stage_name: {"status": "not_started"} for stage_name in ["stage1", "stage2", "stage3", "stage4", "stage5"]}
+    runtime["stage4"] = {"status": "running"}
+    task_state = {
+        "status": "running",
+        "current_stage": "stage4",
+        "current_action": {
+            "mode": "continue_auto",
+            "requested_stage": "stage4",
+            "chain": ["stage4", "stage5"],
+            "status": "running",
+            "stop_requested": True,
+            "stop_stage": "stage4",
+        },
+    }
+
+    status = _resolve_display_status(
+        readiness_status="ready_full",
+        runtime=runtime,
+        task_state=task_state,
+        active_handle=None,
+    )
+
+    assert status == "stopped"
+
+
+def test_normalize_runtime_for_display_marks_stale_running_stage_as_stopped() -> None:
+    runtime = {stage_name: {"status": "not_started"} for stage_name in ["stage1", "stage2", "stage3", "stage4", "stage5"]}
+    runtime["stage4"] = {"status": "running", "exact_count": 0}
+    task_state = {
+        "status": "running",
+        "current_stage": "stage4",
+        "current_action": {
+            "status": "running",
+            "stop_requested": True,
+            "stop_stage": "stage4",
+        },
+    }
+
+    normalized = _normalize_runtime_for_display(
+        runtime=runtime,
+        task_state=task_state,
+        active_handle=None,
+        status="stopped",
+    )
+
+    assert runtime["stage4"]["status"] == "running"
+    assert normalized["stage4"]["status"] == "stopped"
+
+
+def test_timeout_auto_continue_stays_disabled_after_manual_stop(tmp_path: Path) -> None:
+    manager = TaskBoardManager(max_parallel_tasks=1)
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    source_root.mkdir()
+    workspace_root.mkdir()
+
+    task_state = {
+        "status": "stopped",
+        "updated_at": "2026-04-11T00:10:00+00:00",
+        "current_action": {
+            "mode": "continue_auto",
+            "requested_stage": "stage4",
+            "chain": ["stage4", "stage5"],
+            "status": "stopped",
+            "requested_at": "2026-04-11T00:00:00+00:00",
+            "finished_at": "2026-04-11T00:05:00+00:00",
+            "stop_requested": True,
+            "stop_stage": "stage4",
+        },
+    }
+    task = {
+        "task_id": "Alpha",
+        "workspace_root": workspace_root / "Alpha",
+        "source_root": source_root / "Alpha",
+        "task_config": {"auto_continue_on_timeout": True},
+        "continue_action": {
+            "available": True,
+            "resume_stage": "stage4",
+            "chain": ["stage4", "stage5"],
+            "interruption_reason": "Provider request timed out.",
+        },
+        "events": [
+            {
+                "at": "2026-04-11T00:05:00+00:00",
+                "kind": "stopped",
+                "stage": "stage4",
+                "message": "Stage4 timed out before the manual stop completed.",
+                "details": {},
+            }
+        ],
+        "last_error_message": "Provider request timed out.",
+        "exception_report": {"last_error_message": "Provider request timed out."},
+    }
+
+    payload = manager._reconcile_timeout_auto_continue(task, task_state)
+
+    assert payload["enabled"] is True
+    assert payload["timeout_like"] is True
+    assert payload["scheduled"] is False
+    assert "manual stop" in str(payload["reason"]).lower()
+
+
+def test_timeout_auto_continue_fire_skips_manual_stop(tmp_path: Path, monkeypatch) -> None:
+    source_root = tmp_path / "source"
+    workspace_root = tmp_path / "workspace"
+    source_root.mkdir()
+    workspace_root.mkdir()
+    book_root = workspace_root / "Alpha"
+    task_root = book_root / "_task"
+    task_root.mkdir(parents=True, exist_ok=True)
+    task_state_path = task_root / "task_state.json"
+    write_json(
+        task_state_path,
+        {
+            "current_action": {
+                "mode": "continue_auto",
+                "requested_stage": "stage4",
+                "chain": ["stage4"],
+                "status": "stopped",
+                "stop_requested": True,
+                "stop_stage": "stage4",
+            }
+        },
+    )
+
+    manager = TaskBoardManager(max_parallel_tasks=1)
+    continue_calls: list[str] = []
+    task_key = (str(workspace_root), "Alpha")
+    timer = threading.Timer(60.0, lambda: None)
+    manager._auto_continue_tasks[task_key] = SimpleNamespace(
+        task_key=task_key,
+        fingerprint="fp",
+        scheduled_for="2026-04-11T00:06:00+00:00",
+        timer=timer,
+    )
+
+    def fake_scan_task(*, task_id: str, source_root: Path, workspace_root: Path):
+        return {
+            "task_id": task_id,
+            "book_name": task_id,
+            "status": "stopped",
+            "timeout_auto_continue": {
+                "enabled": True,
+                "timeout_like": True,
+            },
+            "continue_action": {
+                "available": True,
+                "resume_stage": "stage4",
+                "chain": ["stage4"],
+            },
+            "task_runtime_paths": {
+                "task_state_path": task_state_path,
+            },
+        }
+
+    def fake_continue_task(*, task_id: str, **kwargs):
+        continue_calls.append(task_id)
+        raise AssertionError("continue_task should not be called after a manual stop")
+
+    monkeypatch.setattr(manager, "_scan_task", fake_scan_task)
+    monkeypatch.setattr(manager, "continue_task", fake_continue_task)
+
+    manager._fire_timeout_auto_continue(
+        task_id="Alpha",
+        source_root=source_root,
+        workspace_root=workspace_root,
+        task_key=task_key,
+        fingerprint="fp",
+    )
+
+    assert continue_calls == []
 
 
 def _wait_for_terminal_task(

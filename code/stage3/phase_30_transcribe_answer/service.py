@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Sequence
 
 from GPT.client.responses_client import StructuredModelClient
-from stage1.json_io import read_json, to_jsonable, write_json
+from stage1.json_io import read_json, read_jsonl, to_jsonable, write_json, write_jsonl
 from stage3.context_memory import build_recent_answer_flow_summary
 from stage3.figure_cropping.cropper import crop_figure_assets
 from stage3.models import (
@@ -25,13 +26,29 @@ from stage3.placement_review.service import (
 )
 from stage3.performance.profiler import classify_model_request_failure, consume_last_call_metrics
 from stage3.phase_50_finalize.renderers import render_answer_markdown
-from stage3.phase_30_transcribe_answer.prompts import render_prompt
-from stage3.phase_30_transcribe_answer.schemas import ANSWER_WINDOW_SCHEMA
+from stage3.phase_30_transcribe_answer.prompts import (
+    render_prompt,
+    render_transcription_prompt,
+    render_window_review_prompt,
+)
+from stage3.phase_30_transcribe_answer.schemas import (
+    ANSWER_TRANSCRIPTION_SCHEMA,
+    ANSWER_WINDOW_REVIEW_SCHEMA,
+    ANSWER_WINDOW_SCHEMA,
+)
 from stage3.record import assert_signature_matches, finish_phase, start_phase
 from stage3.sliding_window import build_previous_page_context, build_window_image_paths, measure_text_context_chars
 from stage3.stop import StopChecker, Stage3StopRequested, raise_if_stop_requested
 
 TRIMMED_TAIL_LIMIT = 800
+ANSWER_PREVIOUS_PAGE_CONTEXT_LIMIT = 400
+PAGE_FILENAME_LINE_RE = re.compile(r"^page_\d+\.(?:png|jpe?g|webp)$", re.IGNORECASE)
+ANSWER_WINDOW_TASK_NAME = "stage3_transcribe_answer_window"
+ANSWER_WINDOW_SCHEMA_NAME = "stage3_transcribe_answer_window"
+ANSWER_TRANSCRIPTION_TASK_NAME = "stage3_transcribe_answer_page_body"
+ANSWER_TRANSCRIPTION_SCHEMA_NAME = "stage3_transcribe_answer_page_body"
+ANSWER_WINDOW_REVIEW_TASK_NAME = "stage3_review_answer_window"
+ANSWER_WINDOW_REVIEW_SCHEMA_NAME = "stage3_review_answer_window"
 
 
 def run(
@@ -41,6 +58,7 @@ def run(
     document_title: str,
     model_client: StructuredModelClient,
     placement_model_client_factory: Callable[[], StructuredModelClient],
+    two_pass_mode: bool = False,
     should_stop: StopChecker = None,
 ) -> AnswerCheckpoint:
     phase_name = "phase_30_transcribe_answer"
@@ -48,6 +66,9 @@ def run(
     performance_page_steps_path = context.performance_page_steps_path_for("answer")
     start_phase(record, phase_name, "transcribing answer pages")
     checkpoint = _load_checkpoint(context)
+    checkpoint_was_prepared = _prepare_checkpoint_for_resume(context, checkpoint)
+    if checkpoint_was_prepared:
+        _write_checkpoint(context, checkpoint)
     processed_before_resume = checkpoint.next_page_index
     step_count = 0
     placement_coordinator = PlacementReviewCoordinator(
@@ -116,6 +137,7 @@ def run(
                 recent_flow_summary=recent_flow_summary,
                 page_started=page_started,
                 flushed_figures=flushed_figures,
+                two_pass_mode=two_pass_mode,
             )
             step_warnings = step_payload["warnings"]
             for warning in step_warnings:
@@ -263,6 +285,7 @@ def _run_single_step(
     recent_flow_summary: str,
     page_started: float,
     flushed_figures: dict[str, Any],
+    two_pass_mode: bool,
 ) -> dict[str, Any]:
     page_paths = list(context.answer_pages)
     labeled_paths = build_window_image_paths(page_paths, checkpoint.next_page_index)
@@ -273,23 +296,17 @@ def _run_single_step(
     )
     previous_page_name = previous_page_context["previous_page_name"]
     previous_page_markdown = str(previous_page_context["previous_page_markdown"] or "")
-    text_context_total_chars = measure_text_context_chars(
-        context.book_summary,
-        recent_flow_summary,
-        previous_page_markdown,
-        checkpoint.carryover_tail,
-    )
-    prompt_started = time.perf_counter()
-    prompt_text = render_prompt(
-        book_name=context.book_name,
-        book_summary=context.book_summary,
-        recent_flow_summary=recent_flow_summary,
+    previous_page_prompt_context = _build_answer_previous_page_context(
         previous_page_name=previous_page_name,
         previous_page_markdown=previous_page_markdown,
         carryover_tail=checkpoint.carryover_tail,
-        labeled_paths=labeled_paths,
     )
-    prompt_build_seconds = time.perf_counter() - prompt_started
+    text_context_total_chars = measure_text_context_chars(
+        context.book_summary,
+        recent_flow_summary,
+        previous_page_prompt_context,
+        checkpoint.carryover_tail,
+    )
     request_metadata = {
         "page_index": checkpoint.next_page_index,
         "current_page_name": page_path.name,
@@ -298,12 +315,78 @@ def _run_single_step(
     }
     request_image_paths = [path for _, path in labeled_paths]
     request_file_sizes = [_safe_file_size(path) for path in request_image_paths]
+    if two_pass_mode:
+        return _run_two_pass_step(
+            context=context,
+            checkpoint=checkpoint,
+            model_client=model_client,
+            page_path=page_path,
+            page_no=page_no,
+            recent_flow_summary=recent_flow_summary,
+            page_started=page_started,
+            flushed_figures=flushed_figures,
+            labeled_paths=labeled_paths,
+            previous_page_name=previous_page_name,
+            previous_page_prompt_context=previous_page_prompt_context,
+            text_context_total_chars=text_context_total_chars,
+            request_metadata=request_metadata,
+            request_image_paths=request_image_paths,
+            request_file_sizes=request_file_sizes,
+        )
+    return _run_legacy_single_pass_step(
+        context=context,
+        checkpoint=checkpoint,
+        model_client=model_client,
+        page_path=page_path,
+        page_no=page_no,
+        recent_flow_summary=recent_flow_summary,
+        page_started=page_started,
+        flushed_figures=flushed_figures,
+        labeled_paths=labeled_paths,
+        previous_page_name=previous_page_name,
+        previous_page_prompt_context=previous_page_prompt_context,
+        text_context_total_chars=text_context_total_chars,
+        request_metadata=request_metadata,
+        request_image_paths=request_image_paths,
+        request_file_sizes=request_file_sizes,
+    )
+
+
+def _run_legacy_single_pass_step(
+    *,
+    context: Stage3Context,
+    checkpoint: AnswerCheckpoint,
+    model_client: StructuredModelClient,
+    page_path: Path,
+    page_no: int,
+    recent_flow_summary: str,
+    page_started: float,
+    flushed_figures: dict[str, Any],
+    labeled_paths: Sequence[tuple[str, Path]],
+    previous_page_name: str | None,
+    previous_page_prompt_context: str,
+    text_context_total_chars: int,
+    request_metadata: dict[str, Any],
+    request_image_paths: Sequence[Path],
+    request_file_sizes: Sequence[int],
+) -> dict[str, Any]:
+    prompt_started = time.perf_counter()
+    prompt_text = render_prompt(
+        book_name=context.book_name,
+        book_summary=context.book_summary,
+        recent_flow_summary=recent_flow_summary,
+        previous_page_name=previous_page_name,
+        previous_page_context=previous_page_prompt_context,
+        carryover_tail=checkpoint.carryover_tail,
+        labeled_paths=labeled_paths,
+    )
+    prompt_build_seconds = time.perf_counter() - prompt_started
     model_started = time.perf_counter()
     try:
         parsed = model_client.create_structured(
-            task_name="stage3_transcribe_answer_window",
+            task_name=ANSWER_WINDOW_TASK_NAME,
             prompt_text=prompt_text,
-            schema_name="stage3_transcribe_answer_window",
+            schema_name=ANSWER_WINDOW_SCHEMA_NAME,
             schema=ANSWER_WINDOW_SCHEMA,
             image_paths=request_image_paths,
             metadata=request_metadata,
@@ -331,7 +414,7 @@ def _run_single_step(
                 "page_no": page_no,
                 "window_page_names": [path.name for _, path in labeled_paths],
                 "previous_page_name": previous_page_name,
-                "previous_page_markdown_chars": len(previous_page_markdown),
+                "previous_page_markdown_chars": len(previous_page_prompt_context),
                 "text_context_total_chars": text_context_total_chars,
                 "window_image_count": len(request_image_paths),
                 "window_image_total_bytes": sum(request_file_sizes),
@@ -347,14 +430,23 @@ def _run_single_step(
         )
         raise
     model_call_seconds = time.perf_counter() - model_started
-    markdown_increment = str(parsed.get("markdown_increment", "")).strip() or f"(empty transcription for {page_path.name})"
+    markdown_increment = _sanitize_answer_markdown_increment(
+        str(parsed.get("markdown_increment", "")),
+        current_page_name=page_path.name,
+    )
+    if not markdown_increment:
+        markdown_increment = f"(empty transcription for {page_path.name})"
     pending_figure_job = _build_pending_figure_job(
         page_path=page_path,
         page_no=page_no,
         anchors=parsed.get("figure_anchors", []),
     )
     step_warnings = _normalize_warning_list(parsed.get("warnings", []))
-    carryover_tail = _trim_tail(str(parsed.get("carryover_tail", "")).strip() or markdown_increment)
+    model_carryover_tail = _sanitize_answer_markdown_increment(
+        str(parsed.get("carryover_tail", "")),
+        current_page_name=page_path.name,
+    )
+    carryover_tail = _trim_tail(model_carryover_tail or markdown_increment)
     page_total_seconds = time.perf_counter() - page_started
     model_request_metrics = consume_last_call_metrics(model_client)
     return {
@@ -374,7 +466,7 @@ def _run_single_step(
             "page_no": page_no,
             "window_page_names": [path.name for _, path in labeled_paths],
             "previous_page_name": previous_page_name,
-            "previous_page_markdown_chars": len(previous_page_markdown),
+            "previous_page_markdown_chars": len(previous_page_prompt_context),
             "text_context_total_chars": text_context_total_chars,
             "book_summary": context.book_summary,
             "recent_flow_summary": recent_flow_summary,
@@ -394,7 +486,7 @@ def _run_single_step(
             "page_no": page_no,
             "window_page_names": [path.name for _, path in labeled_paths],
             "previous_page_name": previous_page_name,
-            "previous_page_markdown_chars": len(previous_page_markdown),
+            "previous_page_markdown_chars": len(previous_page_prompt_context),
             "text_context_total_chars": text_context_total_chars,
             "window_image_count": len(request_image_paths),
             "window_image_total_bytes": sum(request_file_sizes),
@@ -408,6 +500,579 @@ def _run_single_step(
             "model_request": model_request_metrics,
         },
     }
+
+
+def _run_two_pass_step(
+    *,
+    context: Stage3Context,
+    checkpoint: AnswerCheckpoint,
+    model_client: StructuredModelClient,
+    page_path: Path,
+    page_no: int,
+    recent_flow_summary: str,
+    page_started: float,
+    flushed_figures: dict[str, Any],
+    labeled_paths: Sequence[tuple[str, Path]],
+    previous_page_name: str | None,
+    previous_page_prompt_context: str,
+    text_context_total_chars: int,
+    request_metadata: dict[str, Any],
+    request_image_paths: Sequence[Path],
+    request_file_sizes: Sequence[int],
+) -> dict[str, Any]:
+    transcription_image_paths = [request_image_paths[0]] if request_image_paths else []
+    transcription_prompt_started = time.perf_counter()
+    transcription_prompt_text = render_transcription_prompt(
+        book_name=context.book_name,
+        book_summary=context.book_summary,
+        recent_flow_summary=recent_flow_summary,
+        previous_page_name=previous_page_name,
+        previous_page_context=previous_page_prompt_context,
+        carryover_tail=checkpoint.carryover_tail,
+        current_page_path=page_path,
+    )
+    transcription_prompt_build_seconds = time.perf_counter() - transcription_prompt_started
+    transcription_model_started = time.perf_counter()
+    try:
+        transcription_parsed = model_client.create_structured(
+            task_name=ANSWER_TRANSCRIPTION_TASK_NAME,
+            prompt_text=transcription_prompt_text,
+            schema_name=ANSWER_TRANSCRIPTION_SCHEMA_NAME,
+            schema=ANSWER_TRANSCRIPTION_SCHEMA,
+            image_paths=transcription_image_paths,
+            metadata={
+                **request_metadata,
+                "request_role": "answer_text_transcription",
+            },
+        )
+    except Exception as exc:
+        transcription_model_call_seconds = time.perf_counter() - transcription_model_started
+        transcription_request_metrics = consume_last_call_metrics(model_client)
+        failure_analysis = classify_model_request_failure(
+            status="failed",
+            error_message=str(exc),
+            client_metrics=transcription_request_metrics,
+        )
+        transcription_subrequest = _build_answer_subrequest_log(
+            name="text_transcription",
+            task_name=ANSWER_TRANSCRIPTION_TASK_NAME,
+            schema_name=ANSWER_TRANSCRIPTION_SCHEMA_NAME,
+            status="failed",
+            prompt_text=transcription_prompt_text,
+            prompt_build_seconds=transcription_prompt_build_seconds,
+            model_call_seconds=transcription_model_call_seconds,
+            image_paths=transcription_image_paths,
+            warning_count=0,
+            model_request=transcription_request_metrics,
+            include_model_request=True,
+        )
+        _append_jsonl_row(
+            context.performance_page_steps_path_for("answer"),
+            _build_answer_failure_perf_row(
+                error=str(exc),
+                failure_analysis=failure_analysis,
+                page_index=checkpoint.next_page_index,
+                page_path=page_path,
+                page_no=page_no,
+                labeled_paths=labeled_paths,
+                previous_page_name=previous_page_name,
+                previous_page_markdown=previous_page_prompt_context,
+                text_context_total_chars=text_context_total_chars,
+                prompt_chars=len(transcription_prompt_text),
+                prompt_build_seconds=transcription_prompt_build_seconds,
+                model_call_seconds=transcription_model_call_seconds,
+                page_total_seconds=time.perf_counter() - page_started,
+                figure_crop_seconds=float(flushed_figures["crop_seconds"]),
+                figure_count=int(flushed_figures["materialized_figure_count"]),
+                window_image_total_bytes=sum(request_file_sizes),
+                subrequests=[transcription_subrequest],
+                failed_subrequest_name="text_transcription",
+                model_request=transcription_request_metrics,
+            ),
+        )
+        raise
+    transcription_model_call_seconds = time.perf_counter() - transcription_model_started
+    transcription_request_metrics = consume_last_call_metrics(model_client)
+    markdown_increment = _sanitize_answer_markdown_increment(
+        str(transcription_parsed.get("markdown_increment", "")),
+        current_page_name=page_path.name,
+    )
+    if not markdown_increment:
+        markdown_increment = f"(empty transcription for {page_path.name})"
+    transcription_warnings = _normalize_warning_list(transcription_parsed.get("warnings", []))
+    transcription_carryover_tail = _sanitize_answer_markdown_increment(
+        str(transcription_parsed.get("carryover_tail", "")),
+        current_page_name=page_path.name,
+    )
+    carryover_tail = _trim_tail(transcription_carryover_tail or markdown_increment)
+
+    review_prompt_started = time.perf_counter()
+    review_prompt_text = render_window_review_prompt(
+        book_name=context.book_name,
+        book_summary=context.book_summary,
+        recent_flow_summary=recent_flow_summary,
+        previous_page_name=previous_page_name,
+        current_page_markdown=markdown_increment,
+        carryover_tail=carryover_tail,
+        labeled_paths=labeled_paths,
+    )
+    review_prompt_build_seconds = time.perf_counter() - review_prompt_started
+    review_model_started = time.perf_counter()
+    try:
+        review_parsed = model_client.create_structured(
+            task_name=ANSWER_WINDOW_REVIEW_TASK_NAME,
+            prompt_text=review_prompt_text,
+            schema_name=ANSWER_WINDOW_REVIEW_SCHEMA_NAME,
+            schema=ANSWER_WINDOW_REVIEW_SCHEMA,
+            image_paths=request_image_paths,
+            metadata={
+                **request_metadata,
+                "request_role": "answer_window_review",
+                "transcription_chars": len(markdown_increment),
+            },
+        )
+    except Exception as exc:
+        review_model_call_seconds = time.perf_counter() - review_model_started
+        review_request_metrics = consume_last_call_metrics(model_client)
+        failure_analysis = classify_model_request_failure(
+            status="failed",
+            error_message=str(exc),
+            client_metrics=review_request_metrics,
+        )
+        _append_jsonl_row(
+            context.performance_page_steps_path_for("answer"),
+            _build_answer_failure_perf_row(
+                error=str(exc),
+                failure_analysis=failure_analysis,
+                page_index=checkpoint.next_page_index,
+                page_path=page_path,
+                page_no=page_no,
+                labeled_paths=labeled_paths,
+                previous_page_name=previous_page_name,
+                previous_page_markdown=previous_page_prompt_context,
+                text_context_total_chars=text_context_total_chars,
+                prompt_chars=len(transcription_prompt_text) + len(review_prompt_text),
+                prompt_build_seconds=transcription_prompt_build_seconds + review_prompt_build_seconds,
+                model_call_seconds=transcription_model_call_seconds + review_model_call_seconds,
+                page_total_seconds=time.perf_counter() - page_started,
+                figure_crop_seconds=float(flushed_figures["crop_seconds"]),
+                figure_count=int(flushed_figures["materialized_figure_count"]),
+                window_image_total_bytes=sum(request_file_sizes),
+                subrequests=[
+                    _build_answer_subrequest_log(
+                        name="text_transcription",
+                        task_name=ANSWER_TRANSCRIPTION_TASK_NAME,
+                        schema_name=ANSWER_TRANSCRIPTION_SCHEMA_NAME,
+                        status="completed",
+                        prompt_text=transcription_prompt_text,
+                        prompt_build_seconds=transcription_prompt_build_seconds,
+                        model_call_seconds=transcription_model_call_seconds,
+                        image_paths=transcription_image_paths,
+                        warning_count=len(transcription_warnings),
+                        model_request=transcription_request_metrics,
+                        include_model_request=True,
+                    ),
+                    _build_answer_subrequest_log(
+                        name="window_review",
+                        task_name=ANSWER_WINDOW_REVIEW_TASK_NAME,
+                        schema_name=ANSWER_WINDOW_REVIEW_SCHEMA_NAME,
+                        status="failed",
+                        prompt_text=review_prompt_text,
+                        prompt_build_seconds=review_prompt_build_seconds,
+                        model_call_seconds=review_model_call_seconds,
+                        image_paths=request_image_paths,
+                        warning_count=0,
+                        model_request=review_request_metrics,
+                        include_model_request=True,
+                    ),
+                ],
+                failed_subrequest_name="window_review",
+                model_request=review_request_metrics,
+            ),
+        )
+        raise
+    review_model_call_seconds = time.perf_counter() - review_model_started
+    review_request_metrics = consume_last_call_metrics(model_client)
+    review_warnings = _normalize_warning_list(review_parsed.get("warnings", []))
+    final_carryover_tail = _sanitize_answer_markdown_increment(
+        str(review_parsed.get("carryover_tail", "")),
+        current_page_name=page_path.name,
+    )
+    carryover_tail = _trim_tail(final_carryover_tail or carryover_tail)
+    pending_figure_job = _build_pending_figure_job(
+        page_path=page_path,
+        page_no=page_no,
+        anchors=review_parsed.get("figure_anchors", []),
+    )
+    step_warnings = _merge_warning_lists(transcription_warnings, review_warnings)
+    page_total_seconds = time.perf_counter() - page_started
+    transcription_subrequest = _build_answer_subrequest_log(
+        name="text_transcription",
+        task_name=ANSWER_TRANSCRIPTION_TASK_NAME,
+        schema_name=ANSWER_TRANSCRIPTION_SCHEMA_NAME,
+        status="completed",
+        prompt_text=transcription_prompt_text,
+        prompt_build_seconds=transcription_prompt_build_seconds,
+        model_call_seconds=transcription_model_call_seconds,
+        image_paths=transcription_image_paths,
+        warning_count=len(transcription_warnings),
+        model_request=transcription_request_metrics,
+    )
+    review_subrequest = _build_answer_subrequest_log(
+        name="window_review",
+        task_name=ANSWER_WINDOW_REVIEW_TASK_NAME,
+        schema_name=ANSWER_WINDOW_REVIEW_SCHEMA_NAME,
+        status="completed",
+        prompt_text=review_prompt_text,
+        prompt_build_seconds=review_prompt_build_seconds,
+        model_call_seconds=review_model_call_seconds,
+        image_paths=request_image_paths,
+        warning_count=len(review_warnings),
+        model_request=review_request_metrics,
+    )
+    request_image_total_bytes_sum = sum(_safe_file_size(path) for path in transcription_image_paths) + sum(request_file_sizes)
+    return {
+        "chunk": {
+            "page_name": page_path.name,
+            "page_no": page_no,
+            "markdown": markdown_increment,
+            "figure_ids": [],
+            "warnings": step_warnings,
+        },
+        "pending_figure_job": pending_figure_job,
+        "carryover_tail": carryover_tail,
+        "warnings": step_warnings,
+        "step_log": {
+            "page_index": checkpoint.next_page_index,
+            "page_name": page_path.name,
+            "page_no": page_no,
+            "window_page_names": [path.name for _, path in labeled_paths],
+            "previous_page_name": previous_page_name,
+            "previous_page_markdown_chars": len(previous_page_prompt_context),
+            "text_context_total_chars": text_context_total_chars,
+            "book_summary": context.book_summary,
+            "recent_flow_summary": recent_flow_summary,
+            "answer_subrequest_count": 2,
+            "answer_subrequests": [transcription_subrequest, review_subrequest],
+            "transcription_prompt_chars": len(transcription_prompt_text),
+            "transcription_model_call_seconds": transcription_model_call_seconds,
+            "window_review_prompt_chars": len(review_prompt_text),
+            "window_review_model_call_seconds": review_model_call_seconds,
+            "materialized_page_names": list(flushed_figures["materialized_page_names"]),
+            "materialized_figure_ids": list(flushed_figures["materialized_figure_ids"]),
+            "pending_figure_page_name": pending_figure_job.page_name if pending_figure_job is not None else None,
+            "pending_figure_anchor_count": len(pending_figure_job.anchors) if pending_figure_job is not None else 0,
+            "warning_count": len(step_warnings),
+        },
+        "perf_step": {
+            "phase_name": "phase_30_transcribe_answer",
+            "doc_kind": "answer",
+            "status": "completed",
+            "error": "",
+            "page_index": checkpoint.next_page_index,
+            "page_name": page_path.name,
+            "page_no": page_no,
+            "window_page_names": [path.name for _, path in labeled_paths],
+            "previous_page_name": previous_page_name,
+            "previous_page_markdown_chars": len(previous_page_prompt_context),
+            "text_context_total_chars": text_context_total_chars,
+            "window_image_count": len(request_image_paths),
+            "window_image_total_bytes": sum(request_file_sizes),
+            "request_image_count_sum": len(transcription_image_paths) + len(request_image_paths),
+            "request_image_total_bytes_sum": request_image_total_bytes_sum,
+            "prompt_chars": len(transcription_prompt_text) + len(review_prompt_text),
+            "prompt_build_seconds": transcription_prompt_build_seconds + review_prompt_build_seconds,
+            "model_call_seconds": transcription_model_call_seconds + review_model_call_seconds,
+            "answer_subrequest_count": 2,
+            "answer_subrequests": [transcription_subrequest, review_subrequest],
+            "transcription_prompt_chars": len(transcription_prompt_text),
+            "transcription_model_call_seconds": transcription_model_call_seconds,
+            "window_review_prompt_chars": len(review_prompt_text),
+            "window_review_model_call_seconds": review_model_call_seconds,
+            "figure_crop_seconds": float(flushed_figures["crop_seconds"]),
+            "page_total_seconds": page_total_seconds,
+            "figure_count": int(flushed_figures["materialized_figure_count"]),
+            "warning_count": len(step_warnings),
+            "model_request": review_request_metrics,
+            "model_requests": {
+                "text_transcription": transcription_request_metrics,
+                "window_review": review_request_metrics,
+            },
+        },
+    }
+
+
+def _build_answer_subrequest_log(
+    *,
+    name: str,
+    task_name: str,
+    schema_name: str,
+    status: str,
+    prompt_text: str,
+    prompt_build_seconds: float,
+    model_call_seconds: float,
+    image_paths: Sequence[Path],
+    warning_count: int,
+    model_request: dict[str, Any] | None,
+    include_model_request: bool = False,
+) -> dict[str, Any]:
+    image_list = [Path(path) for path in image_paths]
+    row = {
+        "name": name,
+        "task_name": task_name,
+        "schema_name": schema_name,
+        "status": status,
+        "prompt_chars": len(prompt_text),
+        "prompt_build_seconds": float(prompt_build_seconds),
+        "model_call_seconds": float(model_call_seconds),
+        "image_count": len(image_list),
+        "image_total_bytes": sum(_safe_file_size(path) for path in image_list),
+        "image_page_names": [path.name for path in image_list],
+        "warning_count": int(warning_count or 0),
+    }
+    if include_model_request:
+        row["model_request"] = dict(model_request or {})
+    return row
+
+
+def _build_answer_failure_perf_row(
+    *,
+    error: str,
+    failure_analysis: dict[str, Any],
+    page_index: int,
+    page_path: Path,
+    page_no: int,
+    labeled_paths: Sequence[tuple[str, Path]],
+    previous_page_name: str | None,
+    previous_page_markdown: str,
+    text_context_total_chars: int,
+    prompt_chars: int,
+    prompt_build_seconds: float,
+    model_call_seconds: float,
+    page_total_seconds: float,
+    figure_crop_seconds: float,
+    figure_count: int,
+    window_image_total_bytes: int,
+    subrequests: Sequence[dict[str, Any]],
+    failed_subrequest_name: str,
+    model_request: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "phase_name": "phase_30_transcribe_answer",
+        "doc_kind": "answer",
+        "status": "failed",
+        "error": error,
+        "failure_category": failure_analysis["category"],
+        "failure_reason": failure_analysis["reason"],
+        "failure_analysis": failure_analysis,
+        "page_index": page_index,
+        "page_name": page_path.name,
+        "page_no": page_no,
+        "window_page_names": [path.name for _, path in labeled_paths],
+        "previous_page_name": previous_page_name,
+        "previous_page_markdown_chars": len(previous_page_markdown),
+        "text_context_total_chars": text_context_total_chars,
+        "window_image_count": len(labeled_paths),
+        "window_image_total_bytes": int(window_image_total_bytes),
+        "request_image_count_sum": sum(int(item.get("image_count", 0) or 0) for item in subrequests),
+        "request_image_total_bytes_sum": sum(int(item.get("image_total_bytes", 0) or 0) for item in subrequests),
+        "prompt_chars": int(prompt_chars),
+        "prompt_build_seconds": float(prompt_build_seconds),
+        "model_call_seconds": float(model_call_seconds),
+        "answer_subrequest_count": len(subrequests),
+        "completed_subrequest_count": sum(1 for item in subrequests if item.get("status") == "completed"),
+        "failed_subrequest_name": failed_subrequest_name,
+        "answer_subrequests": list(subrequests),
+        "figure_crop_seconds": float(figure_crop_seconds),
+        "page_total_seconds": float(page_total_seconds),
+        "figure_count": int(figure_count),
+        "warning_count": 0,
+        "model_request": dict(model_request or {}),
+        "model_requests": {
+            str(item.get("name", "")): dict(item.get("model_request", {}) or {})
+            for item in subrequests
+            if isinstance(item, dict)
+        },
+    }
+
+
+def _prepare_checkpoint_for_resume(context: Stage3Context, checkpoint: AnswerCheckpoint) -> bool:
+    total_pages = len(context.answer_pages)
+    if checkpoint.next_page_index <= 0 or total_pages <= 0:
+        return False
+    checkpoint_is_complete = (
+        checkpoint.next_page_index >= total_pages
+        and not checkpoint.pending_figure_jobs
+        and not checkpoint.pending_placement_jobs
+    )
+    if checkpoint_is_complete:
+        return False
+
+    rewind_page_index = min(checkpoint.next_page_index - 1, total_pages - 1)
+    page_index_by_name = {path.name: index for index, path in enumerate(context.answer_pages)}
+    rewind_page_names = {
+        path.name
+        for index, path in enumerate(context.answer_pages)
+        if index >= rewind_page_index
+    }
+    if not rewind_page_names:
+        return False
+
+    changed = False
+    kept_chunks: list[dict[str, Any]] = []
+    for raw_chunk in checkpoint.chunks:
+        chunk = dict(raw_chunk)
+        chunk_page_name = str(chunk.get("page_name", "")).strip()
+        chunk_page_index = page_index_by_name.get(chunk_page_name)
+        if chunk_page_index is not None and chunk_page_index >= rewind_page_index:
+            changed = True
+            continue
+        kept_chunks.append(chunk)
+    checkpoint.chunks = kept_chunks
+
+    kept_pending_figure_jobs = [
+        job
+        for job in checkpoint.pending_figure_jobs
+        if job.page_name not in rewind_page_names
+    ]
+    if len(kept_pending_figure_jobs) != len(checkpoint.pending_figure_jobs):
+        checkpoint.pending_figure_jobs = kept_pending_figure_jobs
+        changed = True
+
+    kept_pending_placement_jobs = [
+        job
+        for job in checkpoint.pending_placement_jobs
+        if job.page_name not in rewind_page_names
+    ]
+    if len(kept_pending_placement_jobs) != len(checkpoint.pending_placement_jobs):
+        checkpoint.pending_placement_jobs = kept_pending_placement_jobs
+        changed = True
+
+    kept_figure_assets = [
+        asset
+        for asset in checkpoint.figure_assets
+        if asset.source_page_name not in rewind_page_names
+    ]
+    if len(kept_figure_assets) != len(checkpoint.figure_assets):
+        checkpoint.figure_assets = kept_figure_assets
+        changed = True
+
+    kept_placement_decisions = {
+        page_name: decisions
+        for page_name, decisions in checkpoint.placement_decisions.items()
+        if page_name not in rewind_page_names
+    }
+    if len(kept_placement_decisions) != len(checkpoint.placement_decisions):
+        checkpoint.placement_decisions = kept_placement_decisions
+        changed = True
+
+    if checkpoint.next_page_index != rewind_page_index:
+        checkpoint.next_page_index = rewind_page_index
+        changed = True
+
+    expected_carryover_tail = ""
+    if checkpoint.chunks:
+        expected_carryover_tail = _trim_tail(str(checkpoint.chunks[-1].get("markdown", "")))
+    if checkpoint.carryover_tail != expected_carryover_tail:
+        checkpoint.carryover_tail = expected_carryover_tail
+        changed = True
+
+    inferred_figure_counter = _infer_figure_counter(checkpoint.figure_assets)
+    if checkpoint.figure_counter != inferred_figure_counter:
+        checkpoint.figure_counter = inferred_figure_counter
+        changed = True
+
+    if _truncate_answer_resume_logs(
+        context=context,
+        rewind_page_index=rewind_page_index,
+        rewind_page_names=rewind_page_names,
+    ):
+        changed = True
+
+    return changed
+
+
+def _sanitize_answer_markdown_increment(
+    markdown: str,
+    *,
+    current_page_name: str,
+) -> str:
+    cleaned = str(markdown or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = _strip_leading_page_filename_lines(cleaned, current_page_name=current_page_name)
+    return cleaned.strip()
+
+
+def _strip_leading_page_filename_lines(text: str, *, current_page_name: str) -> str:
+    lines = str(text or "").splitlines()
+    current_name = str(current_page_name or "").strip().lower()
+    while lines:
+        first_line = lines[0].strip()
+        first_lower = first_line.lower()
+        if first_lower and (first_lower == current_name or PAGE_FILENAME_LINE_RE.fullmatch(first_line)):
+            lines.pop(0)
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            continue
+        break
+    return "\n".join(lines).lstrip()
+
+
+def _infer_figure_counter(figure_assets: Sequence[FigureAsset]) -> int:
+    max_counter = 0
+    for asset in figure_assets:
+        figure_id = str(asset.figure_id or "").strip()
+        suffix = figure_id.rsplit("_", 1)[-1]
+        if suffix.isdigit():
+            max_counter = max(max_counter, int(suffix))
+    return max_counter
+
+
+def _truncate_answer_resume_logs(
+    *,
+    context: Stage3Context,
+    rewind_page_index: int,
+    rewind_page_names: set[str],
+) -> bool:
+    changed = False
+    for path in (
+        context.answer_steps_path,
+        context.performance_page_steps_path_for("answer"),
+        context.performance_model_requests_path_for("answer"),
+    ):
+        if _truncate_jsonl_rows(path, rewind_page_index=rewind_page_index, rewind_page_names=rewind_page_names):
+            changed = True
+    return changed
+
+
+def _truncate_jsonl_rows(path: Path, *, rewind_page_index: int, rewind_page_names: set[str]) -> bool:
+    if not path.exists():
+        return False
+    rows = read_jsonl(path)
+    kept_rows = [row for row in rows if _should_keep_resume_log_row(row, rewind_page_index, rewind_page_names)]
+    if len(kept_rows) == len(rows):
+        return False
+    write_jsonl(path, kept_rows)
+    return True
+
+
+def _should_keep_resume_log_row(
+    row: dict[str, Any],
+    rewind_page_index: int,
+    rewind_page_names: set[str],
+) -> bool:
+    for key in ("page_name", "current_page_name", "previous_page_name"):
+        page_name = str(row.get(key, "")).strip()
+        if page_name and page_name in rewind_page_names and key != "previous_page_name":
+            return False
+    page_index = row.get("page_index")
+    if isinstance(page_index, bool):
+        return True
+    try:
+        return int(page_index) < rewind_page_index
+    except (TypeError, ValueError):
+        return True
 
 
 def _parse_page_no(path: Path) -> int:
@@ -432,10 +1097,37 @@ def _normalize_warning_list(value: object) -> list[str]:
     return warnings
 
 
+def _merge_warning_lists(*values: object) -> list[str]:
+    merged: list[str] = []
+    for value in values:
+        for warning in _normalize_warning_list(value):
+            if warning not in merged:
+                merged.append(warning)
+    return merged
+
+
 def _trim_tail(text: str) -> str:
     if len(text) <= TRIMMED_TAIL_LIMIT:
         return text
     return text[-TRIMMED_TAIL_LIMIT:]
+
+
+def _build_answer_previous_page_context(
+    *,
+    previous_page_name: str | None,
+    previous_page_markdown: str,
+    carryover_tail: str,
+) -> str:
+    if previous_page_name is None:
+        return ""
+    if str(carryover_tail or "").strip():
+        return "(full previous-page transcript omitted; rely on carryover tail below for continuity)"
+    cleaned = str(previous_page_markdown or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= ANSWER_PREVIOUS_PAGE_CONTEXT_LIMIT:
+        return cleaned
+    return f"(tail excerpt)\n{cleaned[-ANSWER_PREVIOUS_PAGE_CONTEXT_LIMIT:]}"
 
 
 def _build_pending_figure_job(

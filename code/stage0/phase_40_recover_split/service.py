@@ -124,13 +124,24 @@ def _split_group_worker(context: Stage0Context, group: BookGroup) -> BookGroup:
 def _split_directory_like_unit(context: Stage0Context, group: BookGroup, unit: ClassifiedUnit) -> bool:
     question_paths: list[Path] = []
     answer_paths: list[Path] = []
+    unknown_paths: list[Path] = []
     for pdf_path, sample in zip(unit.pdf_paths, unit.samples, strict=False):
         role = _role_hint_from_name_and_samples(pdf_path.name, sample)
         if role is DocRole.QUESTION:
             question_paths.append(pdf_path)
         elif role is DocRole.ANSWER:
             answer_paths.append(pdf_path)
-    if not question_paths or not answer_paths:
+        else:
+            unknown_paths.append(pdf_path)
+
+    # Common real-world shape: one explicit answer/analysis PDF plus one or more
+    # unlabeled "main book" PDFs. Treat the unlabeled remainder as question-side
+    # when the answer-side is uniquely identified.
+    if not question_paths and answer_paths and unknown_paths:
+        question_paths.extend(unknown_paths)
+        unknown_paths = []
+
+    if not answer_paths or (not question_paths and unknown_paths):
         return False
     question_output = _materialize_side_output(context, group, unit, DocRole.QUESTION, question_paths)
     answer_output = _materialize_side_output(context, group, unit, DocRole.ANSWER, answer_paths)

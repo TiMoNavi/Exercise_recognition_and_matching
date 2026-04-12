@@ -35,3 +35,7 @@ class Stage5Context:
     @property
     def source_snapshot_manifest_path(self) -> Path:
         return self.match_dir / "source_snapshot_manifest.json"
+
+    @property
+    def full_transcription_dir(self) -> Path:
+        return self.result_dir / "整本书转录"

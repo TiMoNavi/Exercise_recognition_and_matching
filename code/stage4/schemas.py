@@ -33,7 +33,11 @@ ANSWER_LOCATOR_SCHEMA = {
     "properties": {
         "decision": {
             "type": "string",
-            "enum": ["candidate_ready", "need_more_answer_context", "weak_boundary", "at_end"],
+            "enum": ["candidate_ready", "skip_non_answer_block", "need_more_answer_context", "weak_boundary", "at_end"],
+        },
+        "block_kind": {
+            "type": "string",
+            "enum": ["matchable_answer_unit", "non_matchable_commentary", "section_heading", "unknown"],
         },
         "candidate": {
             "anyOf": [
@@ -64,7 +68,7 @@ ANSWER_LOCATOR_SCHEMA = {
         "reason": {"type": "string"},
         "warnings": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["decision", "candidate", "consumed_range", "reason", "warnings"],
+    "required": ["decision", "block_kind", "candidate", "consumed_range", "reason", "warnings"],
 }
 
 QUESTION_MATCHER_SCHEMA = {

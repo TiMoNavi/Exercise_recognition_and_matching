@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -12,7 +13,10 @@ if str(CODE_ROOT) not in sys.path:
 
 from GPT.client import FakeResponsesClient
 from stage1.json_io import read_json, read_jsonl
+from stage3.phase_30_transcribe_answer.service import _build_answer_previous_page_context
 from stage3.service import process_explicit_inputs
+from stage4.service import run_stage4
+from stage5.service import run_stage5
 from stage3.stop import Stage3StopRequested
 from stage3.skeleton_parser import parse_skeleton_markdown
 
@@ -21,6 +25,8 @@ EXERCISE_PART = "\u7ec3\u4e60\u90e8\u5206"
 QUESTION_TRANSCRIPTION_TASK = "stage3_transcribe_question_page_body"
 QUESTION_STRUCTURE_TASK = "stage3_review_question_page_structure"
 ANSWER_TRANSCRIPTION_TASK = "stage3_transcribe_answer_window"
+ANSWER_TEXT_TRANSCRIPTION_TASK = "stage3_transcribe_answer_page_body"
+ANSWER_WINDOW_REVIEW_TASK = "stage3_review_answer_window"
 
 
 def _make_png(path: Path, text: str) -> None:
@@ -165,6 +171,17 @@ def _prepare_inputs(root: Path) -> tuple[Path, Path, Path]:
     return question_dir, answer_dir, skeleton_md
 
 
+def _prepare_inputs_without_answers(root: Path) -> tuple[Path, Path, Path]:
+    question_dir = root / "input" / "DemoBook_question"
+    answer_dir = root / "input" / "DemoBook_answer"
+    skeleton_md = root / "input" / "DemoBook_skeleton.md"
+    for page_no in range(1, 5):
+        _make_png(question_dir / f"page_{page_no:04d}.png", f"question {page_no}")
+    answer_dir.mkdir(parents=True, exist_ok=True)
+    _write_skeleton(skeleton_md)
+    return question_dir, answer_dir, skeleton_md
+
+
 class NoAdvanceQuestionClient(FakeResponsesClient):
     def __init__(self) -> None:
         self.question_transcription_prompts: list[str] = []
@@ -223,6 +240,69 @@ class FailOnceAnswerClient(FakeResponsesClient):
             if self.answer_calls == self.fail_on_answer_call and not self.failed:
                 self.failed = True
                 raise RuntimeError("forced answer phase failure")
+        return super().create_structured(**kwargs)
+
+
+def test_stage3_allows_empty_answer_dir_and_chain_continues(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs_without_answers(tmp_path)
+
+    summary = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=tmp_path / "workspace",
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    assert summary["status"] == "completed_with_warning"
+    assert summary["answer_page_count"] == 0
+    assert summary["answer_step_count"] == 0
+
+    output_dir = Path(str(summary["output_dir"]))
+    answer_md_path = Path(str(summary["answer_markdown_path"]))
+    answer_md = answer_md_path.read_text(encoding="utf-8")
+    assert answer_md == "# DemoBook 答案\n"
+
+    record = read_json(output_dir / "stage3_record.json")
+    assert record["overall_status"] == "completed_with_warning"
+    assert any("No answer page images were found" in warning for warning in record["warnings"])
+
+    stage4_summary = run_stage4(output_dir=output_dir, model_client_factory=lambda: FakeResponsesClient(), resume=True)
+    assert stage4_summary["status"] == "completed"
+    assert stage4_summary["exact_count"] == 0
+
+    stage5_summary = run_stage5(output_dir=output_dir)
+    assert stage5_summary["status"] == "completed"
+    assert stage5_summary["pair_count"] == 0
+
+
+class ObserveTwoPassAnswerClient(FakeResponsesClient):
+    def __init__(self) -> None:
+        self.answer_text_prompts: list[str] = []
+        self.answer_review_prompts: list[str] = []
+        self.answer_call_log: list[tuple[str, list[str]]] = []
+
+    def create_structured(self, **kwargs):  # type: ignore[override]
+        task_name = kwargs["task_name"]
+        image_paths = [Path(path).name for path in kwargs.get("image_paths", []) or []]
+        if task_name == ANSWER_TEXT_TRANSCRIPTION_TASK:
+            self.answer_text_prompts.append(str(kwargs.get("prompt_text", "")))
+            self.answer_call_log.append((task_name, image_paths))
+        elif task_name == ANSWER_WINDOW_REVIEW_TASK:
+            self.answer_review_prompts.append(str(kwargs.get("prompt_text", "")))
+            self.answer_call_log.append((task_name, image_paths))
+        return super().create_structured(**kwargs)
+
+
+class FailOnceAnswerReviewClient(FakeResponsesClient):
+    def __init__(self) -> None:
+        self.failed = False
+
+    def create_structured(self, **kwargs):  # type: ignore[override]
+        if kwargs["task_name"] == ANSWER_WINDOW_REVIEW_TASK and not self.failed:
+            self.failed = True
+            raise RuntimeError("forced answer review failure")
         return super().create_structured(**kwargs)
 
 
@@ -327,6 +407,7 @@ def test_stage3_processes_explicit_inputs_and_keeps_outline_switch_local(tmp_pat
         resume=False,
         max_question_pages=4,
         max_answer_pages=2,
+        answer_two_pass_mode=False,
         model_client_factory=lambda: client,
     )
 
@@ -408,10 +489,106 @@ def test_stage3_processes_explicit_inputs_and_keeps_outline_switch_local(tmp_pat
     assert client.answer_prompts
     assert "Book summary:" in client.answer_prompts[0]
     assert "Recent answer flow summary:" in client.answer_prompts[0]
-    assert "Previous page transcript:" in client.answer_prompts[0]
+    assert "Previous page continuity context:" in client.answer_prompts[0]
     assert "Attached images for this step:" in client.answer_prompts[0]
     assert "Preserve formulas with LaTeX" in client.answer_prompts[0]
     assert "page_0101.png" in client.answer_prompts[1]
+
+
+def test_stage3_answer_two_pass_mode_sends_split_requests_and_keeps_outputs_compatible(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+    client = ObserveTwoPassAnswerClient()
+
+    summary = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=False,
+        max_question_pages=4,
+        max_answer_pages=2,
+        answer_two_pass_mode=True,
+        model_client_factory=lambda: client,
+    )
+
+    output_dir = output_root / "DemoBook" / "03_transcription"
+    answer_steps = read_jsonl(output_dir / "answer_steps.jsonl")
+    answer_perf = [row for row in read_jsonl(output_dir / "performance" / "answer" / "page_steps.jsonl") if row["status"] == "completed"]
+
+    assert summary["status"] in {"completed", "completed_with_warning"}
+    assert [row["page_name"] for row in answer_steps] == ["page_0101.png", "page_0102.png"]
+    assert [task_name for task_name, _ in client.answer_call_log] == [
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+    ]
+    assert client.answer_call_log[0][1] == ["page_0101.png"]
+    assert client.answer_call_log[1][1] == ["page_0101.png", "page_0102.png"]
+    assert client.answer_call_log[2][1] == ["page_0102.png"]
+    assert client.answer_call_log[3][1] == ["page_0102.png"]
+    assert "Do not emit figure anchors in this step." in client.answer_text_prompts[0]
+    assert "Do not rewrite, expand, or paraphrase the supplied markdown_increment." in client.answer_review_prompts[0]
+    assert "Current page markdown_increment:" in client.answer_review_prompts[0]
+    assert all(row["answer_subrequest_count"] == 2 for row in answer_perf)
+    assert all(len(row["answer_subrequests"]) == 2 for row in answer_perf)
+    assert answer_perf[0]["request_image_count_sum"] == 3
+    assert answer_perf[1]["request_image_count_sum"] == 2
+    answer_md = Path(str(summary["answer_markdown_path"])).read_text(encoding="utf-8")
+    assert "- synthetic answer transcript for page_0101.png" in answer_md
+    assert "- synthetic answer transcript for page_0102.png" in answer_md
+
+
+def test_stage3_defaults_answer_two_pass_mode_to_true(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+    client = ObserveTwoPassAnswerClient()
+
+    summary = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=False,
+        max_question_pages=4,
+        max_answer_pages=2,
+        model_client_factory=lambda: client,
+    )
+
+    assert summary["status"] in {"completed", "completed_with_warning"}
+    assert [task_name for task_name, _ in client.answer_call_log] == [
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+    ]
+
+
+def test_stage3_answer_previous_page_context_prefers_carryover_tail_over_full_transcript() -> None:
+    context = _build_answer_previous_page_context(
+        previous_page_name="page_0101.png",
+        previous_page_markdown="A" * 2000,
+        carryover_tail="tail snippet",
+    )
+
+    assert "carryover tail" in context
+    assert "A" * 200 not in context
+
+
+def test_stage3_answer_previous_page_context_falls_back_to_tail_excerpt_when_carryover_missing() -> None:
+    previous_page_markdown = "prefix-" + ("B" * 600)
+
+    context = _build_answer_previous_page_context(
+        previous_page_name="page_0101.png",
+        previous_page_markdown=previous_page_markdown,
+        carryover_tail="",
+    )
+
+    assert context.startswith("(tail excerpt)")
+    assert context.endswith("B" * 400)
 
 
 def test_stage3_switches_outline_only_when_model_requests_it(tmp_path: Path) -> None:
@@ -511,6 +688,134 @@ def test_stage3_resume_uses_checkpoint_without_duplicate_steps(tmp_path: Path) -
     assert [row["page_name"] for row in answer_steps] == ["page_0101.png", "page_0102.png"]
 
 
+def test_stage3_answer_two_pass_mode_resume_accepts_completed_legacy_outputs(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+
+    process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=False,
+        max_question_pages=4,
+        max_answer_pages=2,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    resumed = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=True,
+        max_question_pages=4,
+        max_answer_pages=2,
+        answer_two_pass_mode=True,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    assert resumed["status"] in {"completed", "completed_with_warning"}
+
+
+def test_stage3_answer_two_pass_mode_resume_accepts_legacy_in_progress_answer_checkpoint(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+
+    with pytest.raises(RuntimeError, match="forced answer phase failure"):
+        process_explicit_inputs(
+            book_name="DemoBook",
+            question_dir=question_dir,
+            answer_dir=answer_dir,
+            skeleton_md=skeleton_md,
+            output_root=output_root,
+            resume=False,
+            max_question_pages=4,
+            max_answer_pages=2,
+            answer_two_pass_mode=False,
+            mode="answer",
+            model_client_factory=lambda: FailOnceAnswerClient(fail_on_answer_call=2),
+        )
+
+    output_dir = output_root / "DemoBook" / "03_transcription"
+    checkpoint_before_resume = read_json(output_dir / "answer_checkpoint.json")
+    assert checkpoint_before_resume["next_page_index"] == 1
+
+    client = ObserveTwoPassAnswerClient()
+    resumed = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=True,
+        max_question_pages=4,
+        max_answer_pages=2,
+        answer_two_pass_mode=True,
+        mode="answer",
+        model_client_factory=lambda: client,
+    )
+
+    answer_steps = read_jsonl(output_dir / "answer_steps.jsonl")
+
+    assert resumed["status"] in {"completed", "completed_with_warning"}
+    assert [row["page_name"] for row in answer_steps] == ["page_0101.png", "page_0102.png"]
+    assert [task_name for task_name, _ in client.answer_call_log] == [
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+        ANSWER_TEXT_TRANSCRIPTION_TASK,
+        ANSWER_WINDOW_REVIEW_TASK,
+    ]
+    assert client.answer_call_log[0][1] == ["page_0101.png"]
+    assert client.answer_call_log[1][1] == ["page_0101.png", "page_0102.png"]
+    assert client.answer_call_log[2][1] == ["page_0102.png"]
+    assert client.answer_call_log[3][1] == ["page_0102.png"]
+
+
+def test_stage3_legacy_run_signature_is_backfilled_with_answer_two_pass_mode(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+
+    summary = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=False,
+        max_question_pages=4,
+        max_answer_pages=2,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    assert summary["status"] in {"completed", "completed_with_warning"}
+
+    output_dir = output_root / "DemoBook" / "03_transcription"
+    record_path = output_dir / "stage3_record.json"
+    record_payload = read_json(record_path)
+    del record_payload["run_signature"]["answer_two_pass_mode"]
+    record_path.write_text(json.dumps(record_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    resumed = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=True,
+        max_question_pages=4,
+        max_answer_pages=2,
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    backfilled_record = read_json(record_path)
+
+    assert resumed["status"] in {"completed", "completed_with_warning"}
+    assert backfilled_record["run_signature"]["answer_two_pass_mode"] is False
+
+
 def test_stage3_honors_stop_callback_and_resumes_cleanly(tmp_path: Path) -> None:
     question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
     output_root = tmp_path / "workspace_test2"
@@ -566,6 +871,56 @@ def test_stage3_honors_stop_callback_and_resumes_cleanly(tmp_path: Path) -> None
     assert [row["page_name"] for row in answer_steps] == ["page_0101.png", "page_0102.png"]
 
 
+def test_stage3_answer_two_pass_mode_second_pass_failure_does_not_commit_partial_page(tmp_path: Path) -> None:
+    question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
+    output_root = tmp_path / "workspace_test2"
+
+    with pytest.raises(RuntimeError, match="forced answer review failure"):
+        process_explicit_inputs(
+            book_name="DemoBook",
+            question_dir=question_dir,
+            answer_dir=answer_dir,
+            skeleton_md=skeleton_md,
+            output_root=output_root,
+            resume=False,
+            max_question_pages=4,
+            max_answer_pages=2,
+            answer_two_pass_mode=True,
+            mode="answer",
+            model_client_factory=lambda: FailOnceAnswerReviewClient(),
+        )
+
+    output_dir = output_root / "DemoBook" / "03_transcription"
+    answer_checkpoint = read_json(output_dir / "answer_checkpoint.json")
+    answer_perf = read_jsonl(output_dir / "performance" / "answer" / "page_steps.jsonl")
+
+    assert answer_checkpoint["next_page_index"] == 0
+    assert answer_checkpoint["chunks"] == []
+    assert answer_checkpoint["pending_figure_jobs"] == []
+    assert answer_perf[0]["status"] == "failed"
+    assert answer_perf[0]["failed_subrequest_name"] == "window_review"
+    assert answer_perf[0]["completed_subrequest_count"] == 1
+    assert answer_perf[0]["answer_subrequest_count"] == 2
+
+    summary = process_explicit_inputs(
+        book_name="DemoBook",
+        question_dir=question_dir,
+        answer_dir=answer_dir,
+        skeleton_md=skeleton_md,
+        output_root=output_root,
+        resume=True,
+        max_question_pages=4,
+        max_answer_pages=2,
+        answer_two_pass_mode=True,
+        mode="answer",
+        model_client_factory=lambda: FakeResponsesClient(),
+    )
+
+    answer_steps = read_jsonl(output_dir / "answer_steps.jsonl")
+    assert summary["status"] in {"completed", "completed_with_warning"}
+    assert [row["page_name"] for row in answer_steps] == ["page_0101.png", "page_0102.png"]
+
+
 def test_stage3_supports_split_modes_then_finalize(tmp_path: Path) -> None:
     question_dir, answer_dir, skeleton_md = _prepare_inputs(tmp_path)
     output_root = tmp_path / "workspace_test2"
@@ -601,6 +956,7 @@ def test_stage3_supports_split_modes_then_finalize(tmp_path: Path) -> None:
         mode="answer",
         max_question_pages=4,
         max_answer_pages=2,
+        answer_two_pass_mode=False,
         model_client_factory=lambda: FakeResponsesClient(),
     )
 
@@ -730,6 +1086,7 @@ def test_stage3_split_answer_resume_preserves_completed_question_outputs(tmp_pat
             mode="answer",
             max_question_pages=4,
             max_answer_pages=2,
+            answer_two_pass_mode=False,
             model_client_factory=lambda: FailOnceAnswerClient(fail_on_answer_call=2),
         )
 

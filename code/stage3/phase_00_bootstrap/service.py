@@ -38,8 +38,12 @@ def bootstrap_run(
     answer_pages = sorted(answer_dir.glob("page_*.png"), key=page_sort_key)
     if not question_pages:
         raise FileNotFoundError(f"No question page images were found in {question_dir}")
+    answer_warning = ""
     if not answer_pages:
-        raise FileNotFoundError(f"No answer page images were found in {answer_dir}")
+        answer_warning = (
+            f"No answer page images were found in {answer_dir}. "
+            "Continuing with empty answer transcription."
+        )
 
     if max_question_pages is not None:
         question_pages = question_pages[:max_question_pages]
@@ -47,7 +51,7 @@ def bootstrap_run(
         answer_pages = answer_pages[:max_answer_pages]
     if not question_pages:
         raise ValueError("Question page limit filtered out every page.")
-    if not answer_pages:
+    if not answer_pages and not answer_warning:
         raise ValueError("Answer page limit filtered out every page.")
 
     output_book_root = output_root / book_name
@@ -89,5 +93,7 @@ def bootstrap_run(
         run_signature=dict(run_signature),
         started_at=utc_now_iso(),
     )
+    if answer_warning:
+        record.warnings.append(answer_warning)
     write_record(record)
     return context, record

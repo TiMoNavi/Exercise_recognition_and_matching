@@ -4,7 +4,7 @@ import copy
 import shutil
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,8 @@ CATALOGUE_DIR_ALIASES = ("目录",)
 SKELETON_NAME_TOKENS = ("骨架",)
 QUESTION_MD_TOKENS = ("question", "习题")
 ANSWER_MD_TOKENS = ("answer", "答案")
+AUTO_CONTINUE_DELAY_SECONDS = 300.0
+_TASK_EVENT_FILE_LOCK = threading.RLock()
 
 
 @dataclass
@@ -75,11 +77,20 @@ class TaskHandle:
         return (str(self.workspace_root), self.task_id)
 
 
+@dataclass
+class AutoContinueHandle:
+    task_key: tuple[str, str]
+    fingerprint: str
+    scheduled_for: str
+    timer: threading.Timer
+
+
 class TaskBoardManager:
     def __init__(self, *, max_parallel_tasks: int = 2) -> None:
         self._lock = threading.RLock()
         self._slots = threading.Condition(self._lock)
         self._active_tasks: dict[tuple[str, str], TaskHandle] = {}
+        self._auto_continue_tasks: dict[tuple[str, str], AutoContinueHandle] = {}
         self._active_running_count = 0
         self._max_parallel_tasks = max(1, int(max_parallel_tasks))
         self._stage0_handle: Stage0Handle | None = None
@@ -182,6 +193,7 @@ class TaskBoardManager:
         resume: bool = True,
         max_question_pages: int | None = None,
         max_answer_pages: int | None = None,
+        answer_two_pass_mode: bool = True,
         max_parallel_tasks: int | None = None,
     ) -> dict[str, Any]:
         source_root = source_root.resolve()
@@ -228,6 +240,7 @@ class TaskBoardManager:
                         "resume": resume,
                         "max_question_pages": max_question_pages,
                         "max_answer_pages": max_answer_pages,
+                        "answer_two_pass_mode": bool(answer_two_pass_mode),
                     },
                 )
                 accepted.append(task_id)
@@ -259,6 +272,7 @@ class TaskBoardManager:
         resume: bool = True,
         max_question_pages: int | None = None,
         max_answer_pages: int | None = None,
+        answer_two_pass_mode: bool = True,
         max_parallel_tasks: int | None = None,
     ) -> dict[str, Any]:
         source_root = source_root.resolve()
@@ -285,6 +299,7 @@ class TaskBoardManager:
                 "resume": resume,
                 "max_question_pages": max_question_pages,
                 "max_answer_pages": max_answer_pages,
+                "answer_two_pass_mode": bool(answer_two_pass_mode),
             },
         )
         return self.get_task(task_id=task_id, source_root=source_root, workspace_root=workspace_root)
@@ -305,6 +320,7 @@ class TaskBoardManager:
         strip_pages: bool = True,
         max_question_pages: int | None = None,
         max_answer_pages: int | None = None,
+        answer_two_pass_mode: bool = True,
     ) -> dict[str, Any]:
         source_root = source_root.resolve()
         workspace_root = workspace_root.resolve()
@@ -349,9 +365,42 @@ class TaskBoardManager:
                 "resume": True,
                 "max_question_pages": max_question_pages,
                 "max_answer_pages": max_answer_pages,
+                "answer_two_pass_mode": bool(answer_two_pass_mode),
             },
         )
         return self.get_task(task_id=task_id, source_root=source_root, workspace_root=workspace_root)
+
+    def set_task_timeout_auto_continue(
+        self,
+        *,
+        task_id: str,
+        source_root: Path,
+        workspace_root: Path,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        source_root = source_root.resolve()
+        workspace_root = workspace_root.resolve()
+        task = self._scan_task(task_id=task_id, source_root=source_root, workspace_root=workspace_root)
+        if task is None:
+            raise KeyError(f"Unknown task_id: {task_id}")
+        config = dict(task.get("task_config") or {})
+        config["auto_continue_on_timeout"] = bool(enabled)
+        config["updated_at"] = _utc_now_iso()
+        _write_task_config(Path(str(task["book_root"])), config)
+        self._append_task_event(
+            task=task,
+            handle=_synthetic_task_handle(task_id=task_id, source_root=source_root, workspace_root=workspace_root),
+            level="info",
+            kind="task_config_updated",
+            message=(
+                "Enabled automatic continue 5 minutes after timeout-like interruptions."
+                if enabled
+                else "Disabled automatic continue after timeout-like interruptions."
+            ),
+            details={"auto_continue_on_timeout": bool(enabled)},
+        )
+        refreshed = self.get_task(task_id=task_id, source_root=source_root, workspace_root=workspace_root)
+        return refreshed
 
     def clear_task_stage(
         self,
@@ -412,6 +461,7 @@ class TaskBoardManager:
                 raise RuntimeError("This task is not queued or running.")
             if normalized_stage not in handle.chain:
                 raise RuntimeError(f"{normalized_stage} is not part of the active task action.")
+            self._cancel_timeout_auto_continue_locked((str(workspace_root), task_id))
             handle.stop_requested = True
             handle.stop_stage = normalized_stage
             handle.stop_requested_at = handle.stop_requested_at or _utc_now_iso()
@@ -483,6 +533,7 @@ class TaskBoardManager:
             task_key = (str(workspace_root), str(task["task_id"]))
             if task_key in self._active_tasks:
                 raise RuntimeError("This task is already queued or running.")
+            self._cancel_timeout_auto_continue_locked(task_key)
             handle = TaskHandle(
                 task_id=str(task["task_id"]),
                 source_root=source_root,
@@ -685,6 +736,11 @@ class TaskBoardManager:
                 self._release_slot(handle)
             with self._lock:
                 self._active_tasks.pop(handle.key, None)
+            self._scan_task(
+                task_id=handle.task_id,
+                source_root=handle.source_root,
+                workspace_root=handle.workspace_root,
+            )
 
     def _finalize_stopped_task(
         self,
@@ -781,17 +837,22 @@ class TaskBoardManager:
                 resume=bool(options.get("resume", True)),
                 max_question_pages=_int_or_none(options.get("max_question_pages")),
                 max_answer_pages=_int_or_none(options.get("max_answer_pages")),
+                answer_two_pass_mode=bool(options.get("answer_two_pass_mode", True)),
                 mode="all",
                 should_stop=stage3_should_stop,
             )
         if stage_name == "stage4":
             stage3_output_dir = _required_path(task_paths.get("stage3_output_dir"), label="stage3_output_dir")
+            def stage4_should_stop() -> bool:
+                with self._lock:
+                    return bool(handle.stop_requested and handle.stop_stage == "stage4")
             return run_stage4_match(
                 output_dir=stage3_output_dir,
                 provider_profile=options.get("provider_profile"),
                 model=str(options.get("model", "gpt-5.4")),
                 reasoning_effort=str(options.get("reasoning_effort", "high")),
                 resume=bool(options.get("resume", True)),
+                should_stop=stage4_should_stop,
             )
         if stage_name == "stage5":
             stage3_output_dir = _required_path(task_paths.get("stage3_output_dir"), label="stage3_output_dir")
@@ -859,17 +920,27 @@ class TaskBoardManager:
         active_handle = self._active_handle_for(book_name, workspace_root=workspace_root)
         current_action = _build_current_action(active_handle, task_runtime["state"])
         readiness_status = "ready_full" if task_paths["question_pdf"] and task_paths["answer_pdf"] else "ready_partial"
-        stages = _build_stage_controls(
-            task_paths=task_paths,
-            task_state=task_runtime["state"],
-            active_handle=active_handle,
-        )
         status = _resolve_display_status(
             readiness_status=readiness_status,
             runtime=runtime,
             task_state=task_runtime["state"],
             active_handle=active_handle,
         )
+        runtime = _normalize_runtime_for_display(
+            runtime=runtime,
+            task_state=task_runtime["state"],
+            active_handle=active_handle,
+            status=status,
+        )
+        stages = _build_stage_controls(
+            task_paths=task_paths,
+            task_state=task_runtime["state"],
+            active_handle=active_handle,
+        )
+        for stage_name in TASK_STAGES:
+            runtime_status = str(runtime.get(stage_name, {}).get("status", "")).strip()
+            if runtime_status:
+                stages[stage_name]["status"] = runtime_status
         last_error_message = _resolve_last_error(task_runtime["state"], runtime)
         warning_count = _resolve_warning_count(runtime)
         current_stage = _resolve_current_stage(active_handle, task_runtime["state"], runtime)
@@ -888,6 +959,10 @@ class TaskBoardManager:
             bulk_disabled_reason = "Task is already queued or running."
         elif self._stage0_is_active_for(source_root=source_root, workspace_root=workspace_root):
             bulk_disabled_reason = "stage0 importer is running."
+
+        exception_report = copy.deepcopy(task_runtime["exception_report"]) if task_runtime["exception_report"] else None
+        if isinstance(exception_report, dict):
+            exception_report["status"] = status
 
         snapshot = {
             "task_id": book_name,
@@ -910,11 +985,12 @@ class TaskBoardManager:
             "paths": {key: str(value) if isinstance(value, Path) else value for key, value in task_paths.items()},
             "current_action": current_action,
             "continue_action": continue_action,
+            "task_config": task_runtime["config"],
             "task_runtime_paths": task_runtime["paths"],
             "updated_at": _utc_now_iso(),
             "events": task_runtime["events"],
             "event_count": len(task_runtime["events"]),
-            "exception_report": task_runtime["exception_report"] or _build_exception_report(
+            "exception_report": exception_report or _build_exception_report(
                 task_id=book_name,
                 status=status,
                 runtime=runtime,
@@ -923,6 +999,7 @@ class TaskBoardManager:
                 warnings=book_input.warnings,
             ),
         }
+        snapshot["timeout_auto_continue"] = self._reconcile_timeout_auto_continue(snapshot, task_runtime["state"])
         return snapshot
 
     def _build_gray_task_snapshot(self, *, entry: Path, source_root: Path, workspace_root: Path) -> dict[str, Any]:
@@ -979,6 +1056,7 @@ class TaskBoardManager:
                 "interruption_reason": "",
                 "source_status": None,
             },
+            "task_config": _default_task_config(),
             "task_runtime_paths": _task_runtime_paths(workspace_root / entry.name),
             "updated_at": _utc_now_iso(),
             "events": [],
@@ -993,6 +1071,14 @@ class TaskBoardManager:
                 "stage_issues": [],
                 "recovery_suggestions": ["Run stage0 importer to normalize this top-level item into a canonical book task."],
             },
+            "timeout_auto_continue": {
+                "enabled": False,
+                "scheduled": False,
+                "scheduled_for": None,
+                "delay_seconds": int(AUTO_CONTINUE_DELAY_SECONDS),
+                "timeout_like": False,
+                "reason": reason,
+            },
         }
 
     def _read_task_runtime(self, book_root: Path) -> dict[str, Any]:
@@ -1001,11 +1087,13 @@ class TaskBoardManager:
         exception_report = read_json_if_exists(Path(paths["exception_report_path"])) or None
         events_path = Path(paths["task_events_path"])
         events = read_jsonl(events_path) if events_path.exists() else []
+        config = _read_task_config(book_root)
         return {
             "paths": paths,
             "state": state,
             "events": events,
             "exception_report": exception_report,
+            "config": config,
         }
 
     def _update_task_runtime_state(
@@ -1040,6 +1128,7 @@ class TaskBoardManager:
             "current_action": current_action,
             "runtime": task["runtime"],
             "last_result": to_jsonable(last_result) if last_result is not None else None,
+            "last_options": to_jsonable(handle.options),
             "last_error_message": handle.last_error_message,
             "warning_count": task["warning_count"],
             "updated_at": _utc_now_iso(),
@@ -1071,25 +1160,26 @@ class TaskBoardManager:
         details: dict[str, Any] | None = None,
     ) -> None:
         events_path = Path(str(task["task_runtime_paths"]["task_events_path"]))
-        rows = read_jsonl(events_path) if events_path.exists() else []
-        rows.append(
-            {
-                "event_id": len(rows) + 1,
-                "at": _utc_now_iso(),
-                "level": level,
-                "kind": kind,
-                "task_id": task["task_id"],
-                "book_name": task["book_name"],
-                "status": handle.status,
-                "stage": stage,
-                "action_mode": handle.action_mode,
-                "requested_stage": handle.requested_stage,
-                "chain": list(handle.chain),
-                "message": message,
-                "details": to_jsonable(details or {}),
-            }
-        )
-        write_jsonl(events_path, rows)
+        with _TASK_EVENT_FILE_LOCK:
+            rows = read_jsonl(events_path) if events_path.exists() else []
+            rows.append(
+                {
+                    "event_id": len(rows) + 1,
+                    "at": _utc_now_iso(),
+                    "level": level,
+                    "kind": kind,
+                    "task_id": task["task_id"],
+                    "book_name": task["book_name"],
+                    "status": handle.status,
+                    "stage": stage,
+                    "action_mode": handle.action_mode,
+                    "requested_stage": handle.requested_stage,
+                    "chain": list(handle.chain),
+                    "message": message,
+                    "details": to_jsonable(details or {}),
+                }
+            )
+            write_jsonl(events_path, rows)
 
     def _write_exception_report(self, task: dict[str, Any]) -> None:
         report = _build_exception_report(
@@ -1147,6 +1237,157 @@ class TaskBoardManager:
                 and handle.thread.is_alive()
             )
 
+    def _reconcile_timeout_auto_continue(self, task: dict[str, Any], task_state: dict[str, Any]) -> dict[str, Any]:
+        config = _normalize_task_config(task.get("task_config"))
+        enabled = bool(config.get("auto_continue_on_timeout", False))
+        task_key = (str(task["workspace_root"]), str(task["task_id"]))
+        continue_action = dict(task.get("continue_action") or {})
+        timeout_like = _is_timeout_like_task(task)
+        manual_stop_requested = _task_action_has_manual_stop_request(task_state)
+        reason = ""
+        desired = False
+        fingerprint = ""
+        scheduled_for = None
+
+        if not enabled:
+            reason = "未开启超时后自动继续。"
+        elif manual_stop_requested:
+            reason = "A manual stop was requested for this task action, so timeout auto-continue will stay disabled."
+        elif not timeout_like:
+            reason = "当前中断/失败不是超时型异常，不会自动继续。"
+        elif not continue_action.get("available"):
+            reason = str(continue_action.get("reason") or "当前没有可继续的断点。")
+        else:
+            trigger_at = _timeout_auto_continue_trigger_at(task_state=task_state, events=task.get("events", []))
+            if trigger_at is None:
+                reason = "无法确定超时中断发生时间。"
+            else:
+                scheduled_dt = max(_utc_now(), trigger_at + timedelta(seconds=AUTO_CONTINUE_DELAY_SECONDS))
+                scheduled_for = scheduled_dt.isoformat(timespec="seconds")
+                fingerprint = _timeout_auto_continue_fingerprint(
+                    task_state=task_state,
+                    continue_action=continue_action,
+                    trigger_at=trigger_at,
+                    last_error_message=str(task.get("last_error_message", "")),
+                )
+                desired = True
+                reason = "将在超时中断后等待 5 分钟再自动继续。"
+
+        scheduled = False
+        scheduled_reason = reason
+        with self._lock:
+            existing = self._auto_continue_tasks.get(task_key)
+            if not desired:
+                if existing is not None:
+                    self._cancel_timeout_auto_continue_locked(task_key)
+                existing = None
+            elif existing is None or existing.fingerprint != fingerprint or existing.scheduled_for != scheduled_for:
+                self._cancel_timeout_auto_continue_locked(task_key)
+                assert scheduled_for is not None
+                delay_seconds = max(
+                    0.0,
+                    (_parse_iso_datetime(scheduled_for) - _utc_now()).total_seconds(),
+                )
+                timer = threading.Timer(
+                    delay_seconds,
+                    self._fire_timeout_auto_continue,
+                    kwargs={
+                        "task_id": str(task["task_id"]),
+                        "source_root": Path(str(task["source_root"])),
+                        "workspace_root": Path(str(task["workspace_root"])),
+                        "task_key": task_key,
+                        "fingerprint": fingerprint,
+                    },
+                )
+                timer.daemon = True
+                self._auto_continue_tasks[task_key] = AutoContinueHandle(
+                    task_key=task_key,
+                    fingerprint=fingerprint,
+                    scheduled_for=scheduled_for,
+                    timer=timer,
+                )
+                timer.start()
+                existing = self._auto_continue_tasks.get(task_key)
+            scheduled = existing is not None
+            if existing is not None:
+                scheduled_for = existing.scheduled_for
+                scheduled_reason = "已排队等待自动继续。"
+
+        return {
+            "enabled": enabled,
+            "scheduled": scheduled,
+            "scheduled_for": scheduled_for,
+            "delay_seconds": int(AUTO_CONTINUE_DELAY_SECONDS),
+            "timeout_like": timeout_like,
+            "reason": scheduled_reason,
+        }
+
+    def _cancel_timeout_auto_continue_locked(self, task_key: tuple[str, str]) -> None:
+        existing = self._auto_continue_tasks.pop(task_key, None)
+        if existing is not None:
+            existing.timer.cancel()
+
+    def _fire_timeout_auto_continue(
+        self,
+        *,
+        task_id: str,
+        source_root: Path,
+        workspace_root: Path,
+        task_key: tuple[str, str],
+        fingerprint: str,
+    ) -> None:
+        with self._lock:
+            existing = self._auto_continue_tasks.get(task_key)
+            if existing is None or existing.fingerprint != fingerprint:
+                return
+            self._auto_continue_tasks.pop(task_key, None)
+
+        task = self._scan_task(task_id=task_id, source_root=source_root, workspace_root=workspace_root)
+        if task is None:
+            return
+        timeout_payload = dict(task.get("timeout_auto_continue") or {})
+        continue_action = dict(task.get("continue_action") or {})
+        if not timeout_payload.get("enabled") or not timeout_payload.get("timeout_like") or not continue_action.get("available"):
+            return
+
+        task_state = read_json_if_exists(Path(str(task["task_runtime_paths"]["task_state_path"]))) or {}
+        if _task_action_has_manual_stop_request(task_state):
+            return
+        continue_kwargs = _saved_continue_kwargs_from_task_state(task_state)
+        _append_task_event_row(
+            task_runtime_paths=task["task_runtime_paths"],
+            task_id=str(task["task_id"]),
+            book_name=str(task["book_name"]),
+            level="info",
+            kind="timeout_auto_continue_triggered",
+            status=str(task.get("status", "")),
+            stage=_normalize_stage(continue_action.get("resume_stage")),
+            message="Timeout cooldown elapsed; auto-continue is resuming the task.",
+            details={
+                "resume_stage": continue_action.get("resume_stage"),
+                "chain": continue_action.get("chain", []),
+            },
+        )
+        try:
+            self.continue_task(
+                task_id=task_id,
+                source_root=source_root,
+                workspace_root=workspace_root,
+                **continue_kwargs,
+            )
+        except Exception as exc:
+            _append_task_event_row(
+                task_runtime_paths=task["task_runtime_paths"],
+                task_id=str(task["task_id"]),
+                book_name=str(task["book_name"]),
+                level="warning",
+                kind="timeout_auto_continue_failed",
+                status=str(task.get("status", "")),
+                stage=_normalize_stage(continue_action.get("resume_stage")),
+                message=f"Auto-continue could not resume the task: {exc}",
+                details={"error_type": exc.__class__.__name__},
+            )
+
 
 def _build_stage_controls(
     *,
@@ -1167,9 +1408,15 @@ def _build_stage_controls(
     )
     stage5_available = bool(
         task_paths["stage3_output_dir"]
-        and task_paths["matched_pairs"]
-        and task_paths["stage4_source_snapshot_dir"]
-        and task_paths["stage4_source_snapshot_manifest"]
+        and (
+            (
+                task_paths["matched_pairs"]
+                and task_paths["stage4_source_snapshot_dir"]
+                and task_paths["stage4_source_snapshot_manifest"]
+            )
+            or task_paths["question_markdown"]
+            or task_paths["answer_markdown"]
+        )
     )
 
     stage_map = {
@@ -1191,7 +1438,7 @@ def _build_stage_controls(
         },
         "stage5": {
             "available": stage5_available,
-            "reason": None if stage5_available else "Missing stage4 matched_pairs.json or frozen snapshot manifest outputs.",
+            "reason": None if stage5_available else "Missing stage3 transcription outputs or stage4 matched_pairs/source snapshot outputs.",
         },
     }
     clearable_outputs = {
@@ -1471,6 +1718,10 @@ def _resolve_display_status(
         return state_status
     current_action = dict(task_state.get("current_action", {}))
     current_action_status = str(current_action.get("status", "")).strip().lower()
+    if bool(current_action.get("stop_requested")) and (
+        current_action_status in {"queued", "running"} or state_status in {"queued", "running"}
+    ):
+        return "stopped"
     if current_action_status in {"queued", "running"} or state_status in {"queued", "running"}:
         return "interrupted"
     if any(str(runtime.get(stage, {}).get("status", "")).strip().lower() == "running" for stage in TASK_STAGES):
@@ -1488,10 +1739,10 @@ def _resolve_current_stage(
     runtime: dict[str, Any],
 ) -> str | None:
     if active_handle is not None:
-        return active_handle.current_stage
+        return _normalize_stage(active_handle.current_stage)
     current_action = dict(task_state.get("current_action", {}))
     current_action_status = str(current_action.get("status", "")).strip().lower()
-    current_stage = str(task_state.get("current_stage", "")).strip()
+    current_stage = _normalize_stage(task_state.get("current_stage"))
     if current_stage and current_action_status in {"queued", "running"}:
         return current_stage
     for stage_name in TASK_STAGES:
@@ -1504,6 +1755,46 @@ def _resolve_current_stage(
     if current_stage:
         return current_stage
     return None
+
+
+def _normalize_runtime_for_display(
+    *,
+    runtime: dict[str, Any],
+    task_state: dict[str, Any],
+    active_handle: TaskHandle | None,
+    status: str,
+) -> dict[str, Any]:
+    normalized = copy.deepcopy(runtime)
+    if active_handle is not None:
+        return normalized
+
+    current_action = dict(task_state.get("current_action", {}))
+    current_action_status = str(current_action.get("status", "")).strip().lower()
+    state_status = str(task_state.get("status", "")).strip().lower()
+    has_stale_running = (
+        current_action_status in {"queued", "running"}
+        or state_status in {"queued", "running"}
+        or any(str(normalized.get(stage, {}).get("status", "")).strip().lower() == "running" for stage in TASK_STAGES)
+    )
+    if not has_stale_running:
+        return normalized
+
+    stop_requested = bool(current_action.get("stop_requested"))
+    stop_stage = _normalize_stage(current_action.get("stop_stage")) or _normalize_stage(task_state.get("current_stage"))
+    normalized_task_status = str(status or "").strip().lower()
+
+    for stage_name in TASK_STAGES:
+        payload = normalized.get(stage_name)
+        if not isinstance(payload, dict):
+            continue
+        stage_status = str(payload.get("status", "")).strip().lower()
+        if stage_status != "running":
+            continue
+        if stop_requested and normalized_task_status == "stopped" and stage_name == stop_stage:
+            payload["status"] = "stopped"
+        else:
+            payload["status"] = "interrupted"
+    return normalized
 
 
 def _resolve_last_error(task_state: dict[str, Any], runtime: dict[str, Any]) -> str:
@@ -1585,6 +1876,20 @@ def _build_continue_action(
             "interruption_reason": "",
             "source_status": normalized_status or None,
         }
+    if bool(current_action.get("stop_requested")) and normalized_status != "stopped":
+        return {
+            "available": False,
+            "resume_stage": None,
+            "chain": [],
+            "reason": "A manual stop has been requested for this task action.",
+            "interruption_reason": _continue_reason(
+                task_state=task_state,
+                status=normalized_status,
+                events=events,
+                current_action=current_action,
+            ),
+            "source_status": normalized_status or None,
+        }
 
     original_chain = [
         normalized_stage
@@ -1661,10 +1966,16 @@ def _resolve_continue_stage(
 
 
 def _continue_chain(*, resume_stage: str, original_chain: list[str]) -> list[str]:
-    if resume_stage in original_chain:
-        index = original_chain.index(resume_stage)
-        return list(original_chain[index:])
-    stage_index = TASK_STAGES.index(resume_stage)
+    normalized_resume_stage = _normalize_stage(resume_stage)
+    normalized_chain = [stage for stage in original_chain if _normalize_stage(stage) is not None]
+    if normalized_resume_stage is None:
+        return list(normalized_chain)
+    if normalized_resume_stage in normalized_chain:
+        index = normalized_chain.index(normalized_resume_stage)
+        return list(normalized_chain[index:])
+    if normalized_resume_stage not in TASK_STAGES:
+        return list(normalized_chain)
+    stage_index = TASK_STAGES.index(normalized_resume_stage)
     return list(TASK_STAGES[stage_index:])
 
 
@@ -1891,7 +2202,7 @@ def _recovery_suggestions(*, last_failure: dict[str, Any] | None, stage_issues: 
     if stage_name == "stage4":
         return ["Inspect match checkpoints and unresolved answers, then retry from stage4."]
     if stage_name == "stage5":
-        return ["Inspect matched_pairs.json and source_snapshot outputs under 05_match, then retry from stage5."]
+        return ["If stage4 is complete, inspect matched_pairs.json and source_snapshot under 05_match. Otherwise, rerun stage5 from the completed 03_transcription outputs."]
     if any(issue.get("severity") == "warning" for issue in stage_issues):
         return ["Review warnings in the task log and rerun the affected stage only if the outputs look wrong."]
     return ["No active exception. You can rerun a specific stage from the task detail view if needed."]
@@ -1954,25 +2265,26 @@ def _append_task_event_row(
     details: dict[str, Any] | None = None,
 ) -> None:
     events_path = Path(str(task_runtime_paths["task_events_path"]))
-    rows = read_jsonl(events_path) if events_path.exists() else []
-    rows.append(
-        {
-            "event_id": len(rows) + 1,
-            "at": _utc_now_iso(),
-            "level": level,
-            "kind": kind,
-            "task_id": task_id,
-            "book_name": book_name,
-            "status": status,
-            "stage": stage,
-            "action_mode": None,
-            "requested_stage": None,
-            "chain": [],
-            "message": message,
-            "details": to_jsonable(details or {}),
-        }
-    )
-    write_jsonl(events_path, rows)
+    with _TASK_EVENT_FILE_LOCK:
+        rows = read_jsonl(events_path) if events_path.exists() else []
+        rows.append(
+            {
+                "event_id": len(rows) + 1,
+                "at": _utc_now_iso(),
+                "level": level,
+                "kind": kind,
+                "task_id": task_id,
+                "book_name": book_name,
+                "status": status,
+                "stage": stage,
+                "action_mode": None,
+                "requested_stage": None,
+                "chain": [],
+                "message": message,
+                "details": to_jsonable(details or {}),
+            }
+        )
+        write_jsonl(events_path, rows)
 
 
 def _task_runtime_paths(book_root: Path) -> dict[str, str]:
@@ -1982,7 +2294,162 @@ def _task_runtime_paths(book_root: Path) -> dict[str, str]:
         "task_state_path": str(task_root / "task_state.json"),
         "task_events_path": str(task_root / "task_events.jsonl"),
         "exception_report_path": str(task_root / "exception_report.json"),
+        "task_config_path": str(task_root / "task_config.json"),
     }
+
+
+def _default_task_config() -> dict[str, Any]:
+    return {
+        "auto_continue_on_timeout": False,
+    }
+
+
+def _normalize_task_config(payload: object) -> dict[str, Any]:
+    base = _default_task_config()
+    if not isinstance(payload, dict):
+        return base
+    base["auto_continue_on_timeout"] = bool(payload.get("auto_continue_on_timeout", False))
+    if payload.get("updated_at"):
+        base["updated_at"] = str(payload.get("updated_at"))
+    return base
+
+
+def _read_task_config(book_root: Path) -> dict[str, Any]:
+    payload = read_json_if_exists(Path(_task_runtime_paths(book_root)["task_config_path"])) or {}
+    return _normalize_task_config(payload)
+
+
+def _write_task_config(book_root: Path, payload: dict[str, Any]) -> None:
+    config_path = Path(_task_runtime_paths(book_root)["task_config_path"])
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(config_path, _normalize_task_config(payload))
+
+
+def _is_timeout_like_text(value: object) -> bool:
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    return any(
+        token in text
+        for token in (
+            "timeout",
+            "timed out",
+            "readtimeout",
+            "read timeout",
+            "gateway timeout",
+            "524",
+            "超时",
+        )
+    )
+
+
+def _is_timeout_like_task(task: dict[str, Any]) -> bool:
+    texts = [
+        task.get("last_error_message"),
+        dict(task.get("continue_action") or {}).get("interruption_reason"),
+        dict(task.get("exception_report") or {}).get("last_error_message"),
+    ]
+    current_action = dict(task.get("current_action") or {})
+    for event in reversed(_events_for_current_action(task.get("events", []), current_action=current_action)):
+        kind = str(event.get("kind", "")).strip().lower()
+        if kind in {"stage_failed", "stopped"}:
+            texts.append(event.get("message"))
+            break
+    return any(_is_timeout_like_text(text) for text in texts)
+
+
+def _timeout_auto_continue_trigger_at(
+    *,
+    task_state: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> datetime | None:
+    current_action = dict(task_state.get("current_action", {}))
+    last_event = _latest_control_event(events, current_action=current_action)
+    for raw_value in (
+        (last_event or {}).get("at"),
+        current_action.get("finished_at"),
+        task_state.get("updated_at"),
+    ):
+        parsed = _parse_optional_iso_datetime(raw_value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _timeout_auto_continue_fingerprint(
+    *,
+    task_state: dict[str, Any],
+    continue_action: dict[str, Any],
+    trigger_at: datetime,
+    last_error_message: str,
+) -> str:
+    current_action = dict(task_state.get("current_action", {}))
+    requested_at = str(current_action.get("requested_at", "")).strip()
+    resume_stage = str(continue_action.get("resume_stage", "")).strip()
+    return "|".join(
+        [
+            requested_at,
+            trigger_at.isoformat(timespec="seconds"),
+            resume_stage,
+            str(last_error_message or "").strip(),
+        ]
+    )
+
+
+def _saved_continue_kwargs_from_task_state(task_state: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(task_state.get("last_options", {}) or {})
+    return {
+        "provider_profile": payload.get("provider_profile"),
+        "model": str(payload.get("model", "gpt-5.4")),
+        "reasoning_effort": str(payload.get("reasoning_effort", "high")),
+        "dpi": int(payload.get("dpi", 200) or 200),
+        "prefix_limit": int(payload.get("prefix_limit", 12) or 12),
+        "suffix_limit": int(payload.get("suffix_limit", 12) or 12),
+        "move_catalogue_pages": bool(payload.get("move_catalogue_pages", True)),
+        "strip_pages": bool(payload.get("strip_pages", True)),
+        "max_question_pages": _int_or_none(payload.get("max_question_pages")),
+        "max_answer_pages": _int_or_none(payload.get("max_answer_pages")),
+        "answer_two_pass_mode": bool(payload.get("answer_two_pass_mode", True)),
+    }
+
+
+def _task_action_has_manual_stop_request(task_state: dict[str, Any]) -> bool:
+    current_action = dict(task_state.get("current_action", {}) or {})
+    return bool(current_action.get("stop_requested"))
+
+
+def _synthetic_task_handle(*, task_id: str, source_root: Path, workspace_root: Path) -> TaskHandle:
+    return TaskHandle(
+        task_id=task_id,
+        source_root=source_root,
+        workspace_root=workspace_root,
+        options={},
+        action_mode="task_config",
+        requested_stage=None,
+        chain=[],
+        requested_at=_utc_now_iso(),
+        status="completed",
+    )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_optional_iso_datetime(raw_value: object) -> datetime | None:
+    if raw_value in (None, ""):
+        return None
+    try:
+        return _parse_iso_datetime(str(raw_value))
+    except ValueError:
+        return None
+
+
+def _parse_iso_datetime(raw_value: str) -> datetime:
+    parsed = datetime.fromisoformat(str(raw_value))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _gray_reason_for_entry(entry: Path) -> str:
@@ -1997,7 +2464,7 @@ def _stage_result_excerpt(stage_name: str, result: dict[str, Any]) -> dict[str, 
         "stage2": ("status", "record_path", "output_dir", "skeleton_markdown_path"),
         "stage3": ("status", "record_path", "output_dir", "question_markdown_path", "answer_markdown_path"),
         "stage4": ("status", "record_path", "matched_pairs_path", "matched_preview_path", "source_snapshot_dir", "source_snapshot_manifest_path", "exact_count", "probable_count"),
-        "stage5": ("status", "record_path", "output_dir", "aggregated_json_path", "preview_path", "pair_count"),
+        "stage5": ("status", "record_path", "output_dir", "export_mode", "full_transcription_dir", "aggregated_json_path", "preview_path", "pair_count"),
     }
     keys = keys_by_stage.get(stage_name, tuple(result.keys()))
     return {key: to_jsonable(result.get(key)) for key in keys if key in result}

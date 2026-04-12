@@ -30,6 +30,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--book-name", action="append", dest="book_names", default=None)
     parser.add_argument("--max-question-pages", type=int, default=None)
     parser.add_argument("--max-answer-pages", type=int, default=None)
+    parser.add_argument("--answer-two-pass-mode", action=argparse.BooleanOptionalAction, default=True)
     return parser.parse_args()
 
 
@@ -53,6 +54,7 @@ def main() -> None:
         book_names=args.book_names,
         max_question_pages=args.max_question_pages,
         max_answer_pages=args.max_answer_pages,
+        answer_two_pass_mode=args.answer_two_pass_mode,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

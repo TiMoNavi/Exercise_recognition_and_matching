@@ -450,6 +450,42 @@ select {
   margin-top: 14px;
 }
 
+.detail-inline-toggle {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.detail-inline-toggle-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.detail-inline-toggle-label input[type="checkbox"] {
+  appearance: auto;
+  -webkit-appearance: checkbox;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  accent-color: var(--teal);
+  flex: 0 0 auto;
+}
+
+.detail-inline-toggle-label span {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
 .stage-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

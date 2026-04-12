@@ -63,6 +63,7 @@ class PipelineRunManager:
         book_names: Iterable[str] | None = None,
         max_question_pages: int | None = None,
         max_answer_pages: int | None = None,
+        answer_two_pass_mode: bool = True,
     ) -> dict[str, Any]:
         source_root = source_root.resolve()
         workspace_root = workspace_root.resolve()
@@ -95,6 +96,7 @@ class PipelineRunManager:
                 "book_names": sorted(_normalize_book_names(book_names)),
                 "max_question_pages": max_question_pages,
                 "max_answer_pages": max_answer_pages,
+                "answer_two_pass_mode": bool(answer_two_pass_mode),
             },
             "stage0": {
                 "status": "pending" if include_stage0 else "skipped",
@@ -344,6 +346,7 @@ class PipelineRunManager:
                     resume=bool(options["resume"]),
                     max_question_pages=options.get("max_question_pages"),
                     max_answer_pages=options.get("max_answer_pages"),
+                    answer_two_pass_mode=bool(options.get("answer_two_pass_mode", True)),
                     mode="all",
                 )
                 self._mark_book_stage_completed(handle, book_id, stage_name, stage3_summary)

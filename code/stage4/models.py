@@ -196,6 +196,7 @@ class AnswerUnit:
     answer_excerpt: str
     analysis_excerpt: str
     source_range: SourceRange
+    question_lane_key: str = ""
     figure_relpaths: list[str] = field(default_factory=list)
     unit_confidence: float = 0.0
     boundary_confidence: float = 0.0
@@ -207,6 +208,7 @@ class AnswerUnit:
         return cls(
             answer_unit_id=str(payload.get("answer_unit_id", "")),
             order_index=int(payload.get("order_index", 0) or 0),
+            question_lane_key=str(payload.get("question_lane_key", "")),
             raw_label=str(payload.get("raw_label", "")),
             answer_excerpt=str(payload.get("answer_excerpt", "")),
             analysis_excerpt=str(payload.get("analysis_excerpt", "")),
@@ -342,14 +344,23 @@ class MatchState:
     soft_failure_count: int = 0
     next_answer_order_index: int = 1
     next_pair_index: int = 1
+    next_question_lane_index: int = 1
     active_answer_unit_id: str | None = None
+    active_question_lane_key: str | None = None
     active_answer_status: str = "idle"
+    question_lane_cursors: dict[str, int] = field(default_factory=dict)
     finished: bool = False
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any] | None) -> "MatchState":
         payload = dict(payload or {})
         active_answer_unit_id = str(payload.get("active_answer_unit_id", "")).strip() or None
+        active_question_lane_key = str(payload.get("active_question_lane_key", "")).strip() or None
+        question_lane_cursors = {
+            str(key): int(value)
+            for key, value in dict(payload.get("question_lane_cursors", {})).items()
+            if str(key).strip() and value not in (None, "")
+        }
         return cls(
             answer_cursor=int(payload.get("answer_cursor", 1) or 1),
             question_cursor=int(payload.get("question_cursor", 1) or 1),
@@ -359,8 +370,11 @@ class MatchState:
             soft_failure_count=int(payload.get("soft_failure_count", 0) or 0),
             next_answer_order_index=int(payload.get("next_answer_order_index", 1) or 1),
             next_pair_index=int(payload.get("next_pair_index", 1) or 1),
+            next_question_lane_index=int(payload.get("next_question_lane_index", 1) or 1),
             active_answer_unit_id=active_answer_unit_id,
+            active_question_lane_key=active_question_lane_key,
             active_answer_status=str(payload.get("active_answer_status", "idle")),
+            question_lane_cursors=question_lane_cursors,
             finished=bool(payload.get("finished", False)),
         )
 

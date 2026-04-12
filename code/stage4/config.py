@@ -3,9 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-STAGE4_POLICY_VERSION = "stage4_v1_text_only_mainline"
+STAGE4_POLICY_VERSION = "stage4_v3_anchor_filters_lane_seeded_rescue"
 QUESTION_START_PROMPT_VERSION = "stage4.question_start_locator.v1"
-ANSWER_PROMPT_VERSION = "stage4.answer_locator.v1"
+ANSWER_PROMPT_VERSION = "stage4.answer_locator.v2"
 QUESTION_PROMPT_VERSION = "stage4.question_matcher.v1"
 
 
@@ -22,3 +22,5 @@ class Stage4Config:
     question_window_max_expands: int = 2
     max_forward_scans_per_answer: int = 6
     max_soft_failures_per_answer: int = 1
+    question_label_rescue_max_candidates: int = 8
+    question_label_rescue_window_lines: int = 220

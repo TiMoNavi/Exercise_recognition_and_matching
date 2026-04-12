@@ -11,7 +11,7 @@ from GPT.client import ResponsesClient, StructuredModelClient
 from common.settings import load_settings
 from stage1.json_io import read_json
 from stage3.models import ANSWER_MARKDOWN_SUFFIX, QUESTION_MARKDOWN_SUFFIX
-from stage3.record import assert_signature_matches, utc_now_iso
+from stage3.record import assert_signature_matches, backfill_signature_defaults, utc_now_iso
 from stage4.agents import locate_answer_unit, locate_question_start, match_question_window
 from stage4.config import (
     ANSWER_PROMPT_VERSION,
@@ -32,12 +32,69 @@ from stage4.models import (
     Stage4Context,
     UnresolvedAnswer,
 )
-from stage4.parser import load_figure_assets, parse_markdown_document, select_figure_relpaths
+from stage4.parser import load_figure_assets, parse_markdown_document, select_figure_relpaths, tokenize_for_overlap
 from stage4.render import render_matched_pairs, render_matched_preview
 from stage4.state import atomic_write_json, atomic_write_jsonl, atomic_write_text, read_json_if_exists, read_jsonl_if_exists
+from stage4.stop import Stage4StopRequested, StopChecker, raise_if_stop_requested
 
 BOLD_LINE_RE = re.compile(r"^\s*\*\*(.+?)\*\*\s*$")
+LEADING_BOLD_RE = re.compile(r"^\s*\*\*(.+?)\*\*(.*)$")
+HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+(.*\S)\s*$")
 QUESTION_START_HINT_RE = re.compile(r"^(?:例\b|例\s|变式\s*\d+|\d+(?:-\d+)?)", re.IGNORECASE)
+LOCAL_ANSWER_START_RE = re.compile(
+    r"^(?:"
+    r"(?:第\s*[\d一二三四五六七八九十百零两]+(?:题|例|讲))|"
+    r"(?:例|变式)\s*[\d一二三四五六七八九十百零两]+|"
+    r"(?:[\d一二三四五六七八九十百零两]+\s+[A-Z\u221a\u00d7])|"
+    r"(?:[\d一二三四五六七八九十百零两]+)\s*(?:[\.．、]|[)）])|"
+    r"(?:20\d{2}|19\d{2}).{0,24}(?:卷|高考|联考|统考|校考|模拟)"
+    r")",
+    re.IGNORECASE,
+)
+ANSWER_SECTION_TITLE_TERMS = (
+    "答案解析",
+    "解析",
+    "答案",
+    "解答",
+    "详解",
+    "参考答案",
+)
+NON_MATCHABLE_ANSWER_TERMS = (
+    "题目反思",
+    "你以为你会了吗",
+    "考法",
+    "方法讲解",
+    "思路点拨",
+    "规律总结",
+    "易错提醒",
+    "技巧总结",
+    "方法总结",
+    "解题方法",
+    "别慌",
+    "一般情况",
+    "本题对应",
+    "老师有招",
+    "大招解题",
+    "大招总结",
+    "名师大招解析",
+    "考向切片",
+    "觉醒集训",
+)
+NON_MATCHABLE_ANSWER_SUFFIXES = ("讲解", "解析", "总结", "点拨", "技巧", "方法")
+GUIDANCE_HEADING_TERMS = ("老师有招", "大招解题", "大招总结", "名师大招解析")
+ANSWER_GROUP_TITLE_RE = re.compile(
+    r"^\s*[一二三四五六七八九十百千]+\s*(?:[、.．])?"
+    r"(?:\s*(?:[\(（]\s*\d+\s*(?:[-—–~～至]\s*\d+)?\s*[\)）]|\d+\s*(?:[-—–~～至]\s*\d+)))?\s*$"
+)
+BARE_NUMBER_LIST_LABEL_RE = re.compile(r"^\s*\d+\s*(?:[.．、]|[)\uff09])?\s*$")
+
+
+QUESTION_ANCHOR_START_RE = re.compile(
+    r"^\s*(?:(?:\u4f8b|\u53d8\u5f0f)\s*\d+|\d+(?:-\d+)?)"
+    r"(?:\s*[\.．、]|[)）]|\s*【|\s*（|\s*\(|\s+|$)",
+    re.IGNORECASE,
+)
+MATCH_LABEL_TOKEN_RE = re.compile(r"(?:\u4f8b|\u53d8\u5f0f)\s*\d+|\d+(?:-\d+)?", re.IGNORECASE)
 
 
 def _build_model_client_factory(
@@ -63,6 +120,7 @@ def run_stage4(
     reasoning_effort: str = "high",
     resume: bool = True,
     model_client_factory: Callable[[], StructuredModelClient] | None = None,
+    should_stop: StopChecker = None,
 ) -> dict[str, object]:
     output_dir = output_dir.resolve()
     context = _build_context(output_dir)
@@ -174,6 +232,7 @@ def run_stage4(
             _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
 
         if not steps and checkpoint.state.question_cursor <= 1:
+            raise_if_stop_requested(should_stop, location="before question start scan")
             _run_question_start_scan(
                 context=context,
                 question_doc=question_doc,
@@ -183,9 +242,11 @@ def run_stage4(
                 model_client=model_client,
                 config=config,
                 reasoning_effort=reasoning_effort,
+                should_stop=should_stop,
             )
 
         while not state.finished:
+            raise_if_stop_requested(should_stop, location="stage4 main loop")
             if checkpoint.active_answer_unit is None:
                 if state.answer_cursor > answer_doc.line_count:
                     state.finished = True
@@ -202,19 +263,14 @@ def run_stage4(
                     config=config,
                     figure_assets=figure_assets,
                     reasoning_effort=reasoning_effort,
+                    should_stop=should_stop,
                 )
                 continue
 
             if state.question_cursor > question_doc.line_count:
-                _move_active_answer_to_pending(
-                    record=record,
-                    checkpoint=checkpoint,
-                    decision="overshot_suspected",
-                    reason="question cursor reached document end",
-                )
-                _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-                _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
-                continue
+                # Clamp first so section-aware cursor rebasing inside question_match still has a chance to recover
+                # answers that belong to an earlier chapter.
+                state.question_cursor = question_doc.clamp_line(state.question_cursor)
 
             _run_question_match_step(
                 context=context,
@@ -227,21 +283,38 @@ def run_stage4(
                 config=config,
                 figure_assets=figure_assets,
                 reasoning_effort=reasoning_effort,
+                should_stop=should_stop,
             )
 
         if record.pending:
-            _run_pending_compensation_pass(
-                context=context,
-                answer_doc=answer_doc,
-                question_doc=question_doc,
-                record=record,
-                checkpoint=checkpoint,
-                steps=steps,
-                model_client=model_client,
-                figure_assets=figure_assets,
-                reasoning_effort=reasoning_effort,
-                final_pass=True,
-            )
+            raise_if_stop_requested(should_stop, location="before final pending compensation")
+            try:
+                _run_pending_compensation_pass(
+                    context=context,
+                    answer_doc=answer_doc,
+                    question_doc=question_doc,
+                    record=record,
+                    checkpoint=checkpoint,
+                    steps=steps,
+                    model_client=model_client,
+                    figure_assets=figure_assets,
+                    reasoning_effort=reasoning_effort,
+                    final_pass=True,
+                    should_stop=should_stop,
+                )
+            except Stage4StopRequested:
+                raise
+            except Exception as exc:
+                _record_pending_compensation_failure(
+                    context=context,
+                    question_doc=question_doc,
+                    record=record,
+                    checkpoint=checkpoint,
+                    steps=steps,
+                    action="final_compensation_runtime_error_skipped",
+                    error_message=str(exc)[:400],
+                    answer_window=None,
+                )
 
         finished_at = utc_now_iso()
         record.updated_at = finished_at
@@ -250,6 +323,33 @@ def run_stage4(
         checkpoint.updated_at = finished_at
         checkpoint.finished = True
         record.status = _final_status(record)
+        _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
+        return _build_summary(context=context, record=record)
+    except Stage4StopRequested as exc:
+        stopped_at = utc_now_iso()
+        record.updated_at = stopped_at
+        record.finished_at = stopped_at
+        record.last_error_message = ""
+        record.status = "stopped"
+        checkpoint.updated_at = stopped_at
+        checkpoint.finished = False
+        _append_step(
+            steps,
+            kind="stop_requested",
+            decision="manual_stop",
+            action="stop_stage4",
+            state=state,
+            answer_window=(
+                {
+                    "start_line": checkpoint.active_answer_unit.source_range.start_line,
+                    "end_line": checkpoint.active_answer_unit.source_range.end_line,
+                }
+                if checkpoint.active_answer_unit is not None
+                else None
+            ),
+            question_window=None,
+            extra={"message": str(exc)[:400]},
+        )
         _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
         return _build_summary(context=context, record=record)
     except Exception as exc:
@@ -291,12 +391,14 @@ def _run_question_start_scan(
     model_client: StructuredModelClient,
     config: Stage4Config,
     reasoning_effort: str,
+    should_stop: StopChecker,
 ) -> None:
     state = checkpoint.state
     window_size = config.question_start_scan_initial_lines
     scan_round = 0
     while True:
         scan_round += 1
+        raise_if_stop_requested(should_stop, location=f"question start scan round {scan_round}")
         start_line, end_line = question_doc.window_bounds(cursor=1, size=window_size)
         response = locate_question_start(
             model_client=model_client,
@@ -358,6 +460,504 @@ def _run_question_start_scan(
         return
 
 
+def _normalize_answer_locate_response(
+    *,
+    response: dict[str, Any] | None,
+    answer_doc,
+    window_start_line: int,
+    window_end_line: int,
+    is_end_of_document: bool,
+    record: MatchRecord,
+) -> dict[str, Any]:
+    normalized = dict(response or {})
+    normalized["block_kind"] = str(normalized.get("block_kind", "unknown") or "unknown").strip() or "unknown"
+    decision = str(normalized.get("decision", "")).strip()
+    if decision in {"need_more_answer_context", "weak_boundary", "skip_non_answer_block"}:
+        local_candidate = _build_local_answer_candidate_from_window(
+            answer_doc=answer_doc,
+            window_start_line=window_start_line,
+            window_end_line=window_end_line,
+            is_end_of_document=is_end_of_document,
+        )
+        if local_candidate is not None:
+            return local_candidate
+        if decision in {"need_more_answer_context", "weak_boundary"}:
+            return normalized
+    if decision != "candidate_ready":
+        if decision == "skip_non_answer_block" and normalized.get("consumed_range") is None:
+            normalized["consumed_range"] = {
+                "start_line": window_start_line,
+                "end_line": window_start_line,
+            }
+        return normalized
+
+    candidate_payload = normalized.get("candidate")
+    if not isinstance(candidate_payload, dict):
+        raise RuntimeError("stage4 answer locator returned candidate_ready without candidate payload.")
+    candidate = dict(candidate_payload)
+    candidate_range = SourceRange.from_payload(candidate.get("source_range"))
+    if candidate_range.end_line < candidate_range.start_line:
+        _add_record_warning(
+            record,
+            (
+                "answer_locate returned candidate_ready with reversed source_range "
+                f"[{candidate_range.start_line}, {candidate_range.end_line}]."
+            ),
+        )
+        return {
+            "decision": "need_more_answer_context",
+            "candidate": None,
+            "consumed_range": None,
+            "block_kind": "unknown",
+            "reason": "candidate source_range is reversed",
+            "warnings": list(normalized.get("warnings", []) or []),
+        }
+    if candidate_range.start_line < window_start_line or candidate_range.end_line > window_end_line:
+        _add_record_warning(
+            record,
+            (
+                "answer_locate returned candidate_ready with source_range "
+                f"[{candidate_range.start_line}, {candidate_range.end_line}] outside current "
+                f"answer window [{window_start_line}, {window_end_line}]."
+            ),
+        )
+        return {
+            "decision": "need_more_answer_context",
+            "candidate": None,
+            "consumed_range": None,
+            "block_kind": "unknown",
+            "reason": "candidate source_range is outside current answer window",
+            "warnings": list(normalized.get("warnings", []) or []),
+        }
+
+    commentary_boundary = _find_answer_commentary_boundary_line(
+        answer_doc=answer_doc,
+        start_line=candidate_range.start_line + 1,
+        end_line=candidate_range.end_line,
+    )
+    if commentary_boundary is not None and commentary_boundary <= candidate_range.end_line:
+        if commentary_boundary <= candidate_range.start_line:
+            return _build_skip_non_answer_response(
+                start_line=candidate_range.start_line,
+                end_line=candidate_range.end_line,
+                block_kind="non_matchable_commentary",
+                reason="candidate starts at a non-matchable answer commentary block",
+                warnings=normalized.get("warnings", []),
+            )
+        trimmed_end_line = commentary_boundary - 1
+        candidate["source_range"] = {
+            "start_line": candidate_range.start_line,
+            "end_line": trimmed_end_line,
+        }
+        normalized["candidate"] = candidate
+        normalized["consumed_range"] = {
+            "start_line": candidate_range.start_line,
+            "end_line": trimmed_end_line,
+        }
+        candidate_range = SourceRange.from_payload(candidate["source_range"])
+
+    signal_texts = _candidate_signal_texts(
+        answer_doc=answer_doc,
+        start_line=candidate_range.start_line,
+        end_line=candidate_range.end_line,
+        raw_label=str(candidate.get("raw_label", "")).strip(),
+    )
+    if any(_is_non_matchable_answer_text(text) for text in signal_texts):
+        return _build_skip_non_answer_response(
+            start_line=candidate_range.start_line,
+            end_line=candidate_range.end_line,
+            block_kind="non_matchable_commentary",
+            reason="candidate matches a non-matchable answer commentary block",
+            warnings=normalized.get("warnings", []),
+        )
+
+    generic_heading_text = next((text for text in signal_texts if _is_generic_answer_section_title(text)), "")
+    if generic_heading_text:
+        next_anchor = _find_next_answer_anchor_in_range(
+            answer_doc,
+            start_line=candidate_range.start_line + 1,
+            end_line=min(answer_doc.line_count, candidate_range.start_line + 80),
+        )
+        consumed_end_line = max(candidate_range.start_line, next_anchor - 1) if next_anchor is not None else candidate_range.start_line
+        return _build_skip_non_answer_response(
+            start_line=candidate_range.start_line,
+            end_line=consumed_end_line,
+            block_kind="section_heading",
+            reason=f"candidate is only a generic answer section heading: {generic_heading_text}",
+            warnings=normalized.get("warnings", []),
+        )
+
+    if _candidate_needs_more_answer_context(
+        answer_doc=answer_doc,
+        candidate_end_line=candidate_range.end_line,
+        window_end_line=window_end_line,
+        is_end_of_document=is_end_of_document,
+    ):
+        return {
+            "decision": "need_more_answer_context",
+            "candidate": None,
+            "consumed_range": None,
+            "block_kind": "unknown",
+            "reason": "candidate boundary reaches the window tail without a stable downstream anchor",
+            "warnings": list(normalized.get("warnings", []) or []),
+        }
+
+    normalized["block_kind"] = "matchable_answer_unit"
+    normalized["consumed_range"] = {
+        "start_line": candidate_range.start_line,
+        "end_line": candidate_range.end_line,
+    }
+    return normalized
+
+
+def _build_skip_non_answer_response(
+    *,
+    start_line: int,
+    end_line: int,
+    block_kind: str,
+    reason: str,
+    warnings: object,
+) -> dict[str, Any]:
+    return {
+        "decision": "skip_non_answer_block",
+        "candidate": None,
+        "consumed_range": {
+            "start_line": int(start_line),
+            "end_line": int(max(start_line, end_line)),
+        },
+        "block_kind": block_kind,
+        "reason": str(reason).strip(),
+        "warnings": [str(item) for item in warnings if str(item).strip()] if isinstance(warnings, list) else [],
+    }
+
+
+def _candidate_signal_texts(*, answer_doc, start_line: int, end_line: int, raw_label: str) -> list[str]:
+    texts: list[str] = []
+    if raw_label.strip():
+        texts.append(raw_label.strip())
+    start_index = answer_doc.clamp_line(start_line)
+    end_index = answer_doc.clamp_line(end_line)
+    for line in answer_doc.lines[start_index - 1 : end_index]:
+        signal = _line_signal_text(line.text)
+        if signal and signal not in texts:
+            texts.append(signal)
+        if len(texts) >= 8:
+            break
+    return texts
+
+
+def _build_local_answer_candidate_from_window(
+    *,
+    answer_doc,
+    window_start_line: int,
+    window_end_line: int,
+    is_end_of_document: bool = False,
+) -> dict[str, Any] | None:
+    candidate_start_line = _find_next_answer_anchor_in_range(
+        answer_doc,
+        start_line=window_start_line,
+        end_line=window_end_line,
+    )
+    if candidate_start_line is None:
+        return None
+    commentary_boundary = _find_answer_commentary_boundary_line(
+        answer_doc=answer_doc,
+        start_line=candidate_start_line + 1,
+        end_line=window_end_line,
+    )
+    next_anchor = _find_next_answer_anchor_in_range(
+        answer_doc,
+        start_line=candidate_start_line + 1,
+        end_line=window_end_line,
+    )
+    boundaries = [
+        boundary
+        for boundary in [commentary_boundary, next_anchor]
+        if boundary is not None and boundary > candidate_start_line
+    ]
+    if boundaries:
+        candidate_end_line = min(boundaries) - 1
+    elif not is_end_of_document:
+        return {
+            "decision": "need_more_answer_context",
+            "block_kind": "unknown",
+            "candidate": None,
+            "consumed_range": None,
+            "reason": "local anchor found but the answer unit boundary is not yet visible",
+            "warnings": [],
+        }
+    else:
+        candidate_end_line = window_end_line
+    if candidate_end_line < candidate_start_line:
+        return None
+    raw_label_text = answer_doc.raw_text(candidate_start_line, candidate_start_line).splitlines()[0]
+    raw_label, answer_excerpt = _split_local_answer_label_text(raw_label_text)
+    analysis_excerpt = _first_visible_answer_excerpt(
+        answer_doc=answer_doc,
+        start_line=candidate_start_line + 1,
+        end_line=candidate_end_line,
+    )
+    return {
+        "decision": "candidate_ready",
+        "block_kind": "matchable_answer_unit",
+        "candidate": {
+            "raw_label": raw_label,
+            "answer_excerpt": answer_excerpt,
+            "analysis_excerpt": analysis_excerpt,
+            "source_range": {
+                "start_line": candidate_start_line,
+                "end_line": candidate_end_line,
+            },
+            "unit_confidence": 0.76,
+            "boundary_confidence": 0.84,
+        },
+        "consumed_range": {
+            "start_line": candidate_start_line,
+            "end_line": candidate_end_line,
+        },
+        "reason": "local fallback sealed the answer unit at the next stable boundary",
+        "warnings": [],
+    }
+
+
+def _find_answer_commentary_boundary_line(*, answer_doc, start_line: int, end_line: int) -> int | None:
+    start_index = answer_doc.clamp_line(start_line)
+    end_index = answer_doc.clamp_line(end_line)
+    if end_index < start_index:
+        return None
+    for line in answer_doc.lines[start_index - 1 : end_index]:
+        if _is_non_matchable_answer_text(_line_signal_text(line.text)):
+            return line.line_no
+    return None
+
+
+def _candidate_needs_more_answer_context(
+    *,
+    answer_doc,
+    candidate_end_line: int,
+    window_end_line: int,
+    is_end_of_document: bool,
+) -> bool:
+    if is_end_of_document:
+        return False
+    if candidate_end_line < window_end_line - 6:
+        return False
+    next_anchor = _find_next_answer_anchor_in_range(
+        answer_doc,
+        start_line=candidate_end_line + 1,
+        end_line=window_end_line,
+    )
+    return next_anchor is None
+
+
+def _resolve_answer_consumed_range(
+    *,
+    answer_doc,
+    response: dict[str, Any],
+    default_start_line: int,
+    default_end_line: int,
+) -> tuple[int, int]:
+    consumed_payload = response.get("consumed_range")
+    if isinstance(consumed_payload, dict):
+        consumed_range = SourceRange.from_payload(consumed_payload)
+        start_line = answer_doc.clamp_line(consumed_range.start_line)
+        end_line = answer_doc.clamp_line(consumed_range.end_line)
+        if end_line >= start_line:
+            return start_line, end_line
+    if isinstance(response.get("candidate"), dict):
+        candidate_range = SourceRange.from_payload(dict(response["candidate"]).get("source_range"))
+        start_line = answer_doc.clamp_line(candidate_range.start_line)
+        end_line = answer_doc.clamp_line(candidate_range.end_line)
+        if end_line >= start_line:
+            return start_line, end_line
+    start_line = answer_doc.clamp_line(default_start_line)
+    end_line = answer_doc.clamp_line(default_end_line)
+    return start_line, max(start_line, end_line)
+
+
+def _find_next_answer_rescue_cursor(
+    answer_doc,
+    *,
+    current_cursor: int,
+    after_line: int,
+    fallback_line: int,
+) -> int:
+    search_start_line = min(answer_doc.line_count, max(answer_doc.clamp_line(after_line), answer_doc.clamp_line(current_cursor) + 1))
+    next_heading = _find_next_generic_answer_section_title(answer_doc, start_line=search_start_line)
+    next_anchor = _find_next_answer_anchor_in_range(
+        answer_doc,
+        start_line=search_start_line,
+        end_line=answer_doc.line_count,
+    )
+    viable_candidates = sorted(
+        candidate for candidate in [next_heading, next_anchor] if candidate is not None and candidate > current_cursor
+    )
+    if viable_candidates:
+        return viable_candidates[0]
+    return min(answer_doc.line_count + 1, max(current_cursor + 1, fallback_line + 1))
+
+
+def _find_next_generic_answer_section_title(answer_doc, *, start_line: int) -> int | None:
+    start_index = answer_doc.clamp_line(start_line)
+    for line in answer_doc.lines[start_index - 1 :]:
+        if _is_generic_answer_section_title(_line_signal_text(line.text)):
+            return line.line_no
+    return None
+
+
+def _find_next_answer_anchor_in_range(answer_doc, *, start_line: int, end_line: int) -> int | None:
+    if end_line < start_line:
+        return None
+    start_index = answer_doc.clamp_line(start_line)
+    end_index = answer_doc.clamp_line(end_line)
+    for line in answer_doc.lines[start_index - 1 : end_index]:
+        if _is_local_answer_anchor_line(line.text, heading_path=line.heading_path):
+            return line.line_no
+    return None
+
+
+def _line_signal_text(text: str) -> str:
+    bold_inner = _extract_bold_inner_text(text)
+    if bold_inner:
+        return bold_inner
+    heading_match = HEADING_LINE_RE.match(str(text or "").strip())
+    if heading_match is not None:
+        return heading_match.group(1).strip()
+    return str(text or "").strip()
+
+
+def _split_local_answer_label_text(text: str) -> tuple[str, str]:
+    leading_bold_match = LEADING_BOLD_RE.match(str(text or ""))
+    if leading_bold_match is not None:
+        return leading_bold_match.group(1).strip(), leading_bold_match.group(2).strip()
+    signal = _line_signal_text(text)
+    if not signal:
+        return "", ""
+    match = re.match(r"^\s*([^\s　]+)\s*[　 ]*(.*)\s*$", signal)
+    if match is None:
+        return signal, ""
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def _first_visible_answer_excerpt(*, answer_doc, start_line: int, end_line: int) -> str:
+    if end_line < start_line:
+        return ""
+    for line in answer_doc.lines[answer_doc.clamp_line(start_line) - 1 : answer_doc.clamp_line(end_line)]:
+        text = str(line.text or "").strip()
+        if not text or text.startswith("<!--") or text.startswith("!["):
+            continue
+        return text.replace("【解析】", "", 1).strip()
+    return ""
+
+
+def _normalize_signal_text(text: str) -> str:
+    normalized = str(text or "").strip()
+    normalized = normalized.strip("*#>：:[]()（）【】 ")
+    return re.sub(r"\s+", "", normalized)
+
+
+def _is_answer_group_title(text: str) -> bool:
+    signal = _extract_bold_inner_text(text) or str(text or "").strip()
+    if not signal:
+        return False
+    return bool(ANSWER_GROUP_TITLE_RE.fullmatch(signal))
+
+
+def _heading_path_contains_guidance_terms(heading_path: list[str] | None) -> bool:
+    if not heading_path:
+        return False
+    normalized_headings = [_normalize_signal_text(item) for item in heading_path if str(item or "").strip()]
+    return any(term in heading for heading in normalized_headings for term in GUIDANCE_HEADING_TERMS)
+
+
+def _is_guidance_step_anchor(*, text: str, heading_path: list[str] | None) -> bool:
+    if not _heading_path_contains_guidance_terms(heading_path):
+        return False
+    signal = _extract_bold_inner_text(text) or str(text or "").strip()
+    if not signal:
+        return False
+    return bool(BARE_NUMBER_LIST_LABEL_RE.fullmatch(signal))
+
+
+def _looks_like_decimal_answer_data(text: str) -> bool:
+    return bool(re.fullmatch(r"\d+\.\d+", str(text or "").strip()))
+
+
+def _looks_like_answer_label(text: str, *, original_text: str) -> bool:
+    signal = str(text or "").strip()
+    leading_bold_match = LEADING_BOLD_RE.match(str(original_text or ""))
+    candidates = [signal]
+    if leading_bold_match is not None:
+        candidates.insert(0, leading_bold_match.group(1).strip())
+
+    if not any(candidates):
+        return False
+
+    for candidate in candidates:
+        if not candidate or _looks_like_decimal_answer_data(candidate):
+            continue
+        if re.fullmatch(r"\d+\s*[.．、]?\s*[A-Z\u221a\u00d7]\s*(?:【[^】]{0,24}】)?", candidate):
+            return True
+        if re.fullmatch(r"\d+\s*[.．、]?\s*(?:参考答案|答案示例|答案|解析(?:第.*问)?)(?:.*)?", candidate):
+            return True
+        if re.fullmatch(r"\d+\s*[.．、]?\s*(?:\([^)]{0,24}\)|（[^）]{0,24}）)(?:.*)?", candidate):
+            return True
+        if re.fullmatch(r"\d+\s*[.．、]?\s*(?:【[^】]{0,24}】)(?:.*)?", candidate):
+            return True
+        if re.fullmatch(r"第[\d一二三四五六七八九十百零两]+(?:题|例题|变式题?)", candidate):
+            return True
+        if re.fullmatch(r"(?:例题|变式)\s*[\d一二三四五六七八九十百零两]+", candidate):
+            return True
+        if re.fullmatch(r"\d+\s*[.．、]?", candidate) and (BOLD_LINE_RE.match(original_text) or HEADING_LINE_RE.match(original_text)):
+            return True
+    return False
+
+
+def _is_generic_answer_section_title(text: str) -> bool:
+    normalized = _normalize_signal_text(text)
+    if not normalized:
+        return False
+    if normalized in ANSWER_SECTION_TITLE_TERMS:
+        return True
+    if any(ch.isdigit() for ch in normalized):
+        return False
+    return len(normalized) <= 8 and normalized.endswith(("解析", "答案", "详解"))
+
+
+def _is_non_matchable_answer_text(text: str) -> bool:
+    normalized = _normalize_signal_text(text)
+    if not normalized:
+        return False
+    if _is_answer_group_title(text):
+        return True
+    if any(term in normalized for term in NON_MATCHABLE_ANSWER_TERMS):
+        return True
+    if _is_generic_answer_section_title(normalized):
+        return True
+    if any(ch.isdigit() for ch in normalized):
+        return False
+    return len(normalized) <= 12 and normalized.endswith(NON_MATCHABLE_ANSWER_SUFFIXES)
+
+
+def _is_local_answer_anchor_line(text: str, *, heading_path: list[str] | None = None) -> bool:
+    signal = _line_signal_text(text)
+    if (
+        not signal
+        or _is_non_matchable_answer_text(signal)
+        or _is_generic_answer_section_title(signal)
+        or _is_answer_group_title(text)
+        or _is_guidance_step_anchor(text=text, heading_path=heading_path)
+    ):
+        return False
+    if _looks_like_answer_label(signal, original_text=str(text or "")):
+        return True
+    if _looks_like_decimal_answer_data(signal):
+        return False
+    if HEADING_LINE_RE.match(str(text or "").strip()):
+        return False
+    return bool(LOCAL_ANSWER_START_RE.match(signal))
+
+
 def _run_answer_locate_step(
     *,
     context: Stage4Context,
@@ -370,71 +970,164 @@ def _run_answer_locate_step(
     config: Stage4Config,
     figure_assets,
     reasoning_effort: str,
+    should_stop: StopChecker,
 ) -> None:
     state = checkpoint.state
     window_size = config.answer_window_initial_lines + state.answer_window_expands * config.answer_window_expand_lines
     start_line, end_line = answer_doc.window_bounds(cursor=state.answer_cursor, size=window_size)
-    response = locate_answer_unit(
-        model_client=model_client,
-        payload={
-            "window_range": {"start_line": start_line, "end_line": end_line},
-            "window_text": answer_doc.numbered_model_window_text(start_line, end_line),
-            "is_end_of_document": end_line >= answer_doc.line_count,
-        },
-        metadata={
-            "window_start_line": start_line,
-            "window_end_line": end_line,
-            "is_end_of_document": end_line >= answer_doc.line_count,
-            "window_lines": _window_lines(answer_doc, start_line, end_line),
-        },
-        reasoning_effort=reasoning_effort,
-    )
-    decision = str(response.get("decision", "")).strip()
-    action = decision
-
-    if decision == "candidate_ready":
-        candidate = dict(response.get("candidate") or {})
-        candidate_range = SourceRange.from_payload(candidate.get("source_range"))
-        source_range = answer_doc.build_source_range(candidate_range.start_line, candidate_range.end_line)
-        unit = AnswerUnit(
-            answer_unit_id=f"answer_{state.next_answer_order_index:06d}",
-            order_index=state.next_answer_order_index,
-            raw_label=str(candidate.get("raw_label", "")).strip(),
-            answer_excerpt=str(candidate.get("answer_excerpt", "")).strip(),
-            analysis_excerpt=str(candidate.get("analysis_excerpt", "")).strip(),
-            source_range=source_range,
-            figure_relpaths=select_figure_relpaths(
-                doc_kind="answer",
-                source_range=source_range,
-                content_text=answer_doc.raw_text(source_range.start_line, source_range.end_line),
-                inline_paths=answer_doc.image_paths_in_range(source_range.start_line, source_range.end_line),
-                figure_assets=figure_assets,
-            ),
-            unit_confidence=float(candidate.get("unit_confidence", 0.0) or 0.0),
-            boundary_confidence=float(candidate.get("boundary_confidence", 0.0) or 0.0),
-            raw_text=answer_doc.raw_text(source_range.start_line, source_range.end_line),
+    try:
+        raise_if_stop_requested(should_stop, location=f"before answer locate at line {state.answer_cursor}")
+        response = locate_answer_unit(
+            model_client=model_client,
+            payload={
+                "window_range": {"start_line": start_line, "end_line": end_line},
+                "window_text": answer_doc.numbered_model_window_text(start_line, end_line),
+                "is_end_of_document": end_line >= answer_doc.line_count,
+            },
+            metadata={
+                "window_start_line": start_line,
+                "window_end_line": end_line,
+                "is_end_of_document": end_line >= answer_doc.line_count,
+                "window_lines": _window_lines(answer_doc, start_line, end_line),
+            },
+            reasoning_effort=reasoning_effort,
         )
-        checkpoint.active_answer_unit = unit
-        state.active_answer_unit_id = unit.answer_unit_id
-        state.active_answer_status = "ready"
-        state.question_window_expands = 0
-        state.forward_scan_count = 0
-        state.soft_failure_count = 0
-        state.next_answer_order_index += 1
-        _remember_answer_unit(record, unit)
-        action = "lock_active_answer_unit"
-    elif decision in {"need_more_answer_context", "weak_boundary"}:
-        if state.answer_window_expands >= config.answer_window_max_expands:
-            raise RuntimeError("stage4 answer locator exhausted max expansions without a stable answer unit.")
-        state.answer_window_expands += 1
-        state.active_answer_status = decision
-        action = "expand_answer_window"
-    elif decision == "at_end":
-        state.finished = True
-        checkpoint.finished = True
-        action = "finish_at_answer_end"
-    else:
-        raise RuntimeError(f"Unsupported answer locator decision: {decision}")
+        response = _normalize_answer_locate_response(
+            response=response,
+            answer_doc=answer_doc,
+            window_start_line=start_line,
+            window_end_line=end_line,
+            is_end_of_document=end_line >= answer_doc.line_count,
+            record=record,
+        )
+        decision = str(response.get("decision", "")).strip()
+        action = decision
+        block_kind = str(response.get("block_kind", "unknown") or "unknown").strip() or "unknown"
+        step_extra: dict[str, Any] = {"block_kind": block_kind}
+
+        if decision == "candidate_ready":
+            candidate = dict(response.get("candidate") or {})
+            candidate_range = SourceRange.from_payload(candidate.get("source_range"))
+            source_range = answer_doc.build_source_range(candidate_range.start_line, candidate_range.end_line)
+            question_lane_key = _assign_question_lane_key(
+                record=record,
+                state=state,
+                raw_label=str(candidate.get("raw_label", "")).strip(),
+            )
+            unit = AnswerUnit(
+                answer_unit_id=f"answer_{state.next_answer_order_index:06d}",
+                order_index=state.next_answer_order_index,
+                question_lane_key=question_lane_key,
+                raw_label=str(candidate.get("raw_label", "")).strip(),
+                answer_excerpt=str(candidate.get("answer_excerpt", "")).strip(),
+                analysis_excerpt=str(candidate.get("analysis_excerpt", "")).strip(),
+                source_range=source_range,
+                figure_relpaths=select_figure_relpaths(
+                    doc_kind="answer",
+                    source_range=source_range,
+                    content_text=answer_doc.raw_text(source_range.start_line, source_range.end_line),
+                    inline_paths=answer_doc.image_paths_in_range(source_range.start_line, source_range.end_line),
+                    figure_assets=figure_assets,
+                ),
+                unit_confidence=float(candidate.get("unit_confidence", 0.0) or 0.0),
+                boundary_confidence=float(candidate.get("boundary_confidence", 0.0) or 0.0),
+                raw_text=answer_doc.raw_text(source_range.start_line, source_range.end_line),
+            )
+            checkpoint.active_answer_unit = unit
+            state.active_answer_unit_id = unit.answer_unit_id
+            state.active_question_lane_key = question_lane_key
+            state.active_answer_status = "ready"
+            state.question_window_expands = 0
+            state.forward_scan_count = 0
+            state.soft_failure_count = 0
+            state.next_answer_order_index += 1
+            _remember_answer_unit(record, unit)
+            step_extra["question_lane_key"] = question_lane_key
+            lane_info = _restore_question_cursor_for_active_lane(state=state, steps=steps, active=unit)
+            if lane_info:
+                step_extra.update(lane_info)
+            action = "lock_active_answer_unit"
+        elif decision == "skip_non_answer_block":
+            consumed_start_line, consumed_end_line = _resolve_answer_consumed_range(
+                answer_doc=answer_doc,
+                response=response,
+                default_start_line=state.answer_cursor,
+                default_end_line=end_line,
+            )
+            state.answer_cursor = _find_next_answer_rescue_cursor(
+                answer_doc,
+                current_cursor=state.answer_cursor,
+                after_line=consumed_end_line,
+                fallback_line=end_line,
+            )
+            state.answer_window_expands = 0
+            state.question_window_expands = 0
+            state.forward_scan_count = 0
+            state.soft_failure_count = 0
+            state.active_answer_status = "idle"
+            state.active_answer_unit_id = None
+            state.active_question_lane_key = None
+            checkpoint.active_answer_unit = None
+            action = "skip_non_answer_block"
+            _append_step(
+                steps,
+                kind="answer_locate",
+                decision=decision,
+                action=action,
+                state=state,
+                answer_window={"start_line": start_line, "end_line": end_line},
+                question_window=None,
+                extra={
+                    "block_kind": block_kind,
+                    "consumed_range": {
+                        "start_line": consumed_start_line,
+                        "end_line": consumed_end_line,
+                    },
+                    "reason": str(response.get("reason", "")).strip(),
+                },
+            )
+            _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
+            return
+        elif decision in {"need_more_answer_context", "weak_boundary"}:
+            if state.answer_window_expands >= config.answer_window_max_expands:
+                _recover_after_answer_locate_failure(
+                    context=context,
+                    answer_doc=answer_doc,
+                    question_doc=question_doc,
+                    record=record,
+                    checkpoint=checkpoint,
+                    steps=steps,
+                    start_line=start_line,
+                    end_line=end_line,
+                    decision=decision,
+                    error_message="stage4 answer locator exhausted max expansions without a stable answer unit.",
+                )
+                return
+            state.answer_window_expands += 1
+            state.active_answer_status = decision
+            action = "expand_answer_window"
+        elif decision == "at_end":
+            state.finished = True
+            checkpoint.finished = True
+            action = "finish_at_answer_end"
+        else:
+            raise RuntimeError(f"Unsupported answer locator decision: {decision}")
+    except Stage4StopRequested:
+        raise
+    except Exception as exc:
+        _recover_after_answer_locate_failure(
+            context=context,
+            answer_doc=answer_doc,
+            question_doc=question_doc,
+            record=record,
+            checkpoint=checkpoint,
+            steps=steps,
+            start_line=start_line,
+            end_line=end_line,
+            decision=exc.__class__.__name__,
+            error_message=str(exc)[:400],
+        )
+        return
 
     _append_step(
         steps,
@@ -444,6 +1137,53 @@ def _run_answer_locate_step(
         state=state,
         answer_window={"start_line": start_line, "end_line": end_line},
         question_window=None,
+        extra=step_extra,
+    )
+    _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
+
+
+def _recover_after_answer_locate_failure(
+    *,
+    context: Stage4Context,
+    answer_doc,
+    question_doc,
+    record: MatchRecord,
+    checkpoint: MatchCheckpoint,
+    steps: list[dict[str, Any]],
+    start_line: int,
+    end_line: int,
+    decision: str,
+    error_message: str,
+) -> None:
+    state = checkpoint.state
+    message = str(error_message).strip() or "answer locate failed"
+    _add_record_warning(record, f"stage4 answer locate skipped near line {state.answer_cursor}: {message}")
+    state.answer_cursor = _find_next_answer_rescue_cursor(
+        answer_doc,
+        current_cursor=state.answer_cursor,
+        after_line=end_line,
+        fallback_line=end_line,
+    )
+    state.answer_window_expands = 0
+    state.question_window_expands = 0
+    state.forward_scan_count = 0
+    state.soft_failure_count = 0
+    state.active_answer_status = "idle"
+    state.active_answer_unit_id = None
+    state.active_question_lane_key = None
+    checkpoint.active_answer_unit = None
+    _append_step(
+        steps,
+        kind="answer_locate",
+        decision=str(decision).strip() or "runtime_error_skipped",
+        action="recover_after_answer_locate_failure",
+        state=state,
+        answer_window={"start_line": start_line, "end_line": end_line},
+        question_window=None,
+        extra={
+            "error_message": message[:400],
+            "recovery_cursor": state.answer_cursor,
+        },
     )
     _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
 
@@ -460,82 +1200,212 @@ def _run_question_match_step(
     config: Stage4Config,
     figure_assets,
     reasoning_effort: str,
+    should_stop: StopChecker,
 ) -> None:
     state = checkpoint.state
     active = checkpoint.active_answer_unit
     if active is None:
         return
 
+    lane_info = _restore_question_cursor_for_active_lane(state=state, steps=steps, active=active)
     window_size = config.question_window_initial_lines + state.question_window_expands * config.question_window_expand_lines
     start_line, end_line = question_doc.window_bounds(cursor=state.question_cursor, size=window_size)
-    response = match_question_window(
-        model_client=model_client,
-        payload={
-            "active_answer_unit": {
-                "raw_label": active.raw_label,
-                "answer_excerpt": active.answer_excerpt,
-                "analysis_excerpt": active.analysis_excerpt,
-                "source_range": active.source_range,
+    logged_question_window = {"start_line": start_line, "end_line": end_line}
+    step_extra = dict(lane_info or {})
+    try:
+        raise_if_stop_requested(should_stop, location=f"before question match for {active.answer_unit_id}")
+        response = match_question_window(
+            model_client=model_client,
+            payload={
+                "active_answer_unit": {
+                    "raw_label": active.raw_label,
+                    "answer_excerpt": active.answer_excerpt,
+                    "analysis_excerpt": active.analysis_excerpt,
+                    "source_range": active.source_range,
+                },
+                "question_window_range": {"start_line": start_line, "end_line": end_line},
+                "question_window_text": question_doc.numbered_model_window_text(start_line, end_line),
+                "is_end_of_document": end_line >= question_doc.line_count,
             },
-            "question_window_range": {"start_line": start_line, "end_line": end_line},
-            "question_window_text": question_doc.numbered_model_window_text(start_line, end_line),
-            "is_end_of_document": end_line >= question_doc.line_count,
-        },
-        metadata={
-            "answer_label": active.raw_label,
-            "window_start_line": start_line,
-            "window_end_line": end_line,
-            "is_end_of_document": end_line >= question_doc.line_count,
-            "window_lines": _window_lines(question_doc, start_line, end_line),
-        },
-        reasoning_effort=reasoning_effort,
-    )
-    decision = str(response.get("decision", "")).strip()
-    action = decision
-    accepted_exact: MatchEntry | None = None
+            metadata={
+                "answer_label": active.raw_label,
+                "window_start_line": start_line,
+                "window_end_line": end_line,
+                "is_end_of_document": end_line >= question_doc.line_count,
+                "window_lines": _window_lines(question_doc, start_line, end_line),
+            },
+            reasoning_effort=reasoning_effort,
+        )
+        response = _normalize_match_response_to_window(
+            response=response,
+            window_start_line=start_line,
+            window_end_line=end_line,
+            record=record,
+            context_label="question_match",
+        )
+        decision = str(response.get("decision", "")).strip()
+        action = decision
+        accepted_exact: MatchEntry | None = None
+        rescue_result: dict[str, Any] | None = None
 
-    if decision == "accept_exact":
-        matched_range_payload = SourceRange.from_payload(response.get("matched_range"))
-        matched_range = question_doc.build_source_range(
-            matched_range_payload.start_line,
-            matched_range_payload.end_line,
-        )
-        question_text = question_doc.raw_text(matched_range.start_line, matched_range.end_line)
-        accepted_exact = MatchEntry(
-            pair_id=f"pair_{state.next_pair_index:06d}",
-            order_index=active.order_index,
-            status="exact",
-            answer=active,
-            question_source_range=matched_range,
-            question_excerpt=matched_range.excerpt_head or question_text[:200],
-            question_figure_relpaths=select_figure_relpaths(
-                doc_kind="question",
-                source_range=matched_range,
-                content_text=question_text,
-                inline_paths=question_doc.image_paths_in_range(matched_range.start_line, matched_range.end_line),
+        if decision == "accept_exact":
+            accepted_exact = _build_match_entry(
+                state=state,
+                active=active,
+                question_doc=question_doc,
                 figure_assets=figure_assets,
-            ),
-            match=MatchPayload.from_payload(response),
-        )
-        _store_match(record, accepted_exact)
-        _remove_pending(record, active.answer_unit_id)
-        _remove_unresolved(record, active.answer_unit_id)
-        state.next_pair_index += 1
-        state.question_cursor = matched_range.end_line + 1
-        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-        action = "accept_exact_and_advance"
-    elif decision in {"no_match_yet", "need_more_question_context"}:
-        if decision == "need_more_question_context" and state.question_window_expands < config.question_window_max_expands:
-            state.question_window_expands += 1
-            action = "expand_question_window"
-        else:
-            next_cursor = min(question_doc.line_count, state.question_cursor + config.question_window_expand_lines)
-            can_advance = next_cursor > state.question_cursor
-            if state.forward_scan_count < config.max_forward_scans_per_answer and can_advance:
-                state.question_cursor = next_cursor
-                state.question_window_expands = 0
-                state.forward_scan_count += 1
-                action = "advance_question_cursor"
+                response=response,
+                status="exact",
+            )
+            _store_match(record, accepted_exact)
+            _remove_pending(record, active.answer_unit_id)
+            _remove_unresolved(record, active.answer_unit_id)
+            state.next_pair_index += 1
+            state.question_cursor = accepted_exact.question_source_range.end_line + 1
+            _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+            action = "accept_exact_and_advance"
+        elif decision in {"no_match_yet", "need_more_question_context"}:
+            if decision == "need_more_question_context" and state.question_window_expands < config.question_window_max_expands:
+                state.question_window_expands += 1
+                action = "expand_question_window"
+            else:
+                next_cursor = min(question_doc.line_count, state.question_cursor + config.question_window_expand_lines)
+                can_advance = next_cursor > state.question_cursor
+                if state.forward_scan_count < config.max_forward_scans_per_answer and can_advance:
+                    state.question_cursor = next_cursor
+                    _remember_question_lane_cursor(state=state, lane_key=active.question_lane_key, line_no=state.question_cursor)
+                    state.question_window_expands = 0
+                    state.forward_scan_count += 1
+                    action = "advance_question_cursor"
+                else:
+                    rescue_result = _try_label_window_rescue(
+                        active=active,
+                        question_doc=question_doc,
+                        record=record,
+                        state=state,
+                        steps=steps,
+                        model_client=model_client,
+                        figure_assets=figure_assets,
+                        reasoning_effort=reasoning_effort,
+                        config=config,
+                        allow_backward=True,
+                        context_label="question_match_rescue",
+                        should_stop=should_stop,
+                    )
+                    if rescue_result is not None:
+                        decision = str(rescue_result["decision"])
+                        logged_question_window = dict(rescue_result["question_window"])
+                        step_extra.update(dict(rescue_result.get("step_extra", {}) or {}))
+                        match_entry = rescue_result["match_entry"]
+                        _store_match(record, match_entry)
+                        _remove_pending(record, active.answer_unit_id)
+                        _remove_unresolved(record, active.answer_unit_id)
+                        state.question_cursor = match_entry.question_source_range.end_line + 1
+                        if match_entry.status == "exact":
+                            accepted_exact = match_entry
+                            state.next_pair_index += 1
+                            action = "accept_exact_via_label_rescue"
+                        else:
+                            action = "record_probable_via_label_rescue"
+                        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+                    else:
+                        _add_unresolved(
+                            record,
+                            UnresolvedAnswer(
+                                answer_unit_id=active.answer_unit_id,
+                                order_index=active.order_index,
+                                decision=decision,
+                                reason=str(response.get("reason", "")).strip() or "question search exhausted",
+                            ),
+                        )
+                        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+                        action = "mark_unresolved_after_exhaustion"
+        elif decision == "accept_probable":
+            probable_entry = _build_match_entry(
+                state=state,
+                active=active,
+                question_doc=question_doc,
+                figure_assets=figure_assets,
+                response=response,
+                status="probable",
+            )
+            _store_match(record, probable_entry)
+            _remove_pending(record, active.answer_unit_id)
+            _remove_unresolved(record, active.answer_unit_id)
+            state.question_cursor = probable_entry.question_source_range.end_line + 1
+            _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+            action = "record_probable_and_advance"
+        elif decision == "overshot_suspected":
+            rescue_result = _try_label_window_rescue(
+                active=active,
+                question_doc=question_doc,
+                record=record,
+                state=state,
+                steps=steps,
+                model_client=model_client,
+                figure_assets=figure_assets,
+                reasoning_effort=reasoning_effort,
+                config=config,
+                allow_backward=True,
+                context_label="question_match_rescue",
+                should_stop=should_stop,
+            )
+            if rescue_result is not None:
+                decision = str(rescue_result["decision"])
+                logged_question_window = dict(rescue_result["question_window"])
+                step_extra.update(dict(rescue_result.get("step_extra", {}) or {}))
+                match_entry = rescue_result["match_entry"]
+                _store_match(record, match_entry)
+                _remove_pending(record, active.answer_unit_id)
+                _remove_unresolved(record, active.answer_unit_id)
+                state.question_cursor = match_entry.question_source_range.end_line + 1
+                if match_entry.status == "exact":
+                    accepted_exact = match_entry
+                    state.next_pair_index += 1
+                    action = "accept_exact_via_label_rescue"
+                else:
+                    action = "record_probable_via_label_rescue"
+                _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+            else:
+                _move_active_answer_to_pending(
+                    record=record,
+                    checkpoint=checkpoint,
+                    decision=decision,
+                    reason=str(response.get("reason", "")).strip(),
+                )
+                _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+                action = "mark_pending_and_advance"
+        elif decision in {"ambiguous", "wrong_candidate_kind"}:
+            rescue_result = _try_label_window_rescue(
+                active=active,
+                question_doc=question_doc,
+                record=record,
+                state=state,
+                steps=steps,
+                model_client=model_client,
+                figure_assets=figure_assets,
+                reasoning_effort=reasoning_effort,
+                config=config,
+                allow_backward=True,
+                context_label="question_match_rescue",
+                should_stop=should_stop,
+            )
+            if rescue_result is not None:
+                decision = str(rescue_result["decision"])
+                logged_question_window = dict(rescue_result["question_window"])
+                step_extra.update(dict(rescue_result.get("step_extra", {}) or {}))
+                match_entry = rescue_result["match_entry"]
+                _store_match(record, match_entry)
+                _remove_pending(record, active.answer_unit_id)
+                _remove_unresolved(record, active.answer_unit_id)
+                state.question_cursor = match_entry.question_source_range.end_line + 1
+                if match_entry.status == "exact":
+                    accepted_exact = match_entry
+                    state.next_pair_index += 1
+                    action = "accept_exact_via_label_rescue"
+                else:
+                    action = "record_probable_via_label_rescue"
+                _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
             else:
                 _add_unresolved(
                     record,
@@ -543,64 +1413,28 @@ def _run_question_match_step(
                         answer_unit_id=active.answer_unit_id,
                         order_index=active.order_index,
                         decision=decision,
-                        reason=str(response.get("reason", "")).strip() or "question search exhausted",
+                        reason=str(response.get("reason", "")).strip(),
                     ),
                 )
                 _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-                action = "mark_unresolved_after_exhaustion"
-    elif decision == "accept_probable":
-        matched_range_payload = SourceRange.from_payload(response.get("matched_range"))
-        matched_range = question_doc.build_source_range(
-            matched_range_payload.start_line,
-            matched_range_payload.end_line,
-        )
-        question_text = question_doc.raw_text(matched_range.start_line, matched_range.end_line)
-        _store_match(
-            record,
-            MatchEntry(
-                pair_id=f"probable_{active.answer_unit_id}",
-                order_index=active.order_index,
-                status="probable",
-                answer=active,
-                question_source_range=matched_range,
-                question_excerpt=matched_range.excerpt_head or question_text[:200],
-                question_figure_relpaths=select_figure_relpaths(
-                    doc_kind="question",
-                    source_range=matched_range,
-                    content_text=question_text,
-                    inline_paths=question_doc.image_paths_in_range(matched_range.start_line, matched_range.end_line),
-                    figure_assets=figure_assets,
-                ),
-                match=MatchPayload.from_payload(response),
-            ),
-        )
-        _remove_pending(record, active.answer_unit_id)
-        _remove_unresolved(record, active.answer_unit_id)
-        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-        action = "record_probable_and_advance"
-    elif decision == "overshot_suspected":
-        _move_active_answer_to_pending(
+                action = "mark_unresolved_and_advance"
+        else:
+            raise RuntimeError(f"Unsupported question matcher decision: {decision}")
+    except Stage4StopRequested:
+        raise
+    except Exception as exc:
+        _skip_active_answer_on_runtime_error(
+            context=context,
+            answer_doc=answer_doc,
+            question_doc=question_doc,
             record=record,
             checkpoint=checkpoint,
-            decision=decision,
-            reason=str(response.get("reason", "")).strip(),
+            steps=steps,
+            start_line=start_line,
+            end_line=end_line,
+            error_message=str(exc)[:400],
         )
-        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-        action = "mark_pending_and_advance"
-    elif decision in {"ambiguous", "wrong_candidate_kind"}:
-        _add_unresolved(
-            record,
-            UnresolvedAnswer(
-                answer_unit_id=active.answer_unit_id,
-                order_index=active.order_index,
-                decision=decision,
-                reason=str(response.get("reason", "")).strip(),
-            ),
-        )
-        _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
-        action = "mark_unresolved_and_advance"
-    else:
-        raise RuntimeError(f"Unsupported question matcher decision: {decision}")
+        return
 
     _append_step(
         steps,
@@ -609,28 +1443,46 @@ def _run_question_match_step(
         action=action,
         state=state,
         answer_window={"start_line": active.source_range.start_line, "end_line": active.source_range.end_line},
-        question_window={"start_line": start_line, "end_line": end_line},
+        question_window=logged_question_window,
+        extra=step_extra or None,
     )
     _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
     if accepted_exact is not None and record.pending:
-        _run_pending_compensation_pass(
-            context=context,
-            answer_doc=answer_doc,
-            question_doc=question_doc,
-            record=record,
-            checkpoint=checkpoint,
-            steps=steps,
-            model_client=model_client,
-            figure_assets=figure_assets,
-            reasoning_effort=reasoning_effort,
-            newly_confirmed_exact=accepted_exact,
-            final_pass=False,
-        )
+        try:
+            _run_pending_compensation_pass(
+                context=context,
+                answer_doc=answer_doc,
+                question_doc=question_doc,
+                record=record,
+                checkpoint=checkpoint,
+                steps=steps,
+                model_client=model_client,
+                figure_assets=figure_assets,
+                reasoning_effort=reasoning_effort,
+                newly_confirmed_exact=accepted_exact,
+                final_pass=False,
+                should_stop=should_stop,
+            )
+        except Stage4StopRequested:
+            raise
+        except Exception as exc:
+            _record_pending_compensation_failure(
+                context=context,
+                question_doc=question_doc,
+                record=record,
+                checkpoint=checkpoint,
+                steps=steps,
+                action="compensation_runtime_error_skipped",
+                error_message=str(exc)[:400],
+                answer_window={"start_line": active.source_range.start_line, "end_line": active.source_range.end_line},
+            )
 
 
 def _advance_after_soft_terminal(*, answer_doc, checkpoint: MatchCheckpoint) -> None:
     state = checkpoint.state
     active = checkpoint.active_answer_unit
+    if active is not None:
+        _remember_question_lane_cursor(state=state, lane_key=active.question_lane_key, line_no=state.question_cursor)
     if active is not None:
         state.answer_cursor = active.source_range.end_line + 1
     state.answer_window_expands = 0
@@ -639,7 +1491,48 @@ def _advance_after_soft_terminal(*, answer_doc, checkpoint: MatchCheckpoint) -> 
     state.soft_failure_count = 0
     state.active_answer_status = "idle"
     state.active_answer_unit_id = None
+    state.active_question_lane_key = None
     checkpoint.active_answer_unit = None
+
+
+def _skip_active_answer_on_runtime_error(
+    *,
+    context: Stage4Context,
+    answer_doc,
+    question_doc,
+    record: MatchRecord,
+    checkpoint: MatchCheckpoint,
+    steps: list[dict[str, Any]],
+    start_line: int,
+    end_line: int,
+    error_message: str,
+) -> None:
+    active = checkpoint.active_answer_unit
+    if active is None:
+        return
+    message = str(error_message).strip() or "question match failed"
+    _add_record_warning(record, f"stage4 question match skipped for {active.answer_unit_id}: {message}")
+    _add_unresolved(
+        record,
+        UnresolvedAnswer(
+            answer_unit_id=active.answer_unit_id,
+            order_index=active.order_index,
+            decision="runtime_error_skipped",
+            reason=message[:400],
+        ),
+    )
+    _advance_after_soft_terminal(answer_doc=answer_doc, checkpoint=checkpoint)
+    _append_step(
+        steps,
+        kind="question_match",
+        decision="runtime_error_skipped",
+        action="skip_active_answer_on_runtime_error",
+        state=checkpoint.state,
+        answer_window={"start_line": active.source_range.start_line, "end_line": active.source_range.end_line},
+        question_window={"start_line": start_line, "end_line": end_line},
+        extra={"error_message": message[:400]},
+    )
+    _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
 
 
 def _move_active_answer_to_pending(
@@ -668,6 +1561,439 @@ def _move_active_answer_to_pending(
     record.pending.append(pending)
 
 
+def _assign_question_lane_key(*, record: MatchRecord, state: MatchState, raw_label: str) -> str:
+    previous = record.answer_units[-1] if record.answer_units else None
+    if previous is None:
+        lane_key = f"lane_{state.next_question_lane_index:04d}"
+        state.next_question_lane_index += 1
+        return lane_key
+    previous_lane_key = previous.question_lane_key or "lane_0001"
+    if _should_start_new_question_lane(previous_label=previous.raw_label, current_label=raw_label):
+        lane_key = f"lane_{state.next_question_lane_index:04d}"
+        state.next_question_lane_index += 1
+        return lane_key
+    return previous_lane_key
+
+
+def _should_start_new_question_lane(*, previous_label: str, current_label: str) -> bool:
+    previous_number = _leading_label_number(previous_label)
+    current_number = _leading_label_number(current_label)
+    if previous_number is None or current_number is None:
+        return False
+    return current_number < previous_number
+
+
+def _normalized_question_lane_key(lane_key: str | None) -> str:
+    key = str(lane_key or "").strip()
+    return key or "lane_0001"
+
+
+def _restore_question_cursor_for_active_lane(
+    *,
+    state: MatchState,
+    steps: list[dict[str, Any]],
+    active: AnswerUnit,
+) -> dict[str, Any] | None:
+    lane_key = _normalized_question_lane_key(active.question_lane_key)
+    current_cursor = max(1, int(state.question_cursor or 1))
+    fallback_cursor = state.question_lane_cursors.get(lane_key)
+    if fallback_cursor is None:
+        initial_cursor = _initial_question_cursor(steps)
+        fallback_cursor = current_cursor if current_cursor > initial_cursor else initial_cursor
+        state.question_lane_cursors[lane_key] = fallback_cursor
+    state.question_cursor = max(1, int(fallback_cursor))
+    state.active_question_lane_key = lane_key
+    if state.question_cursor == current_cursor:
+        return None
+    return {
+        "question_cursor_rebased_from": current_cursor,
+        "question_cursor_rebased_to": state.question_cursor,
+        "question_cursor_rebase_reason": f"restored question cursor for {lane_key}",
+    }
+
+
+def _remember_question_lane_cursor(*, state: MatchState, lane_key: str, line_no: int) -> None:
+    key = _normalized_question_lane_key(lane_key)
+    state.question_lane_cursors[key] = max(1, int(line_no or 1))
+
+
+def _build_match_entry(
+    *,
+    state: MatchState,
+    active: AnswerUnit,
+    question_doc,
+    figure_assets,
+    response: dict[str, Any],
+    status: str,
+) -> MatchEntry:
+    matched_range_payload = SourceRange.from_payload(response.get("matched_range"))
+    matched_range = question_doc.build_source_range(
+        matched_range_payload.start_line,
+        matched_range_payload.end_line,
+    )
+    question_text = question_doc.raw_text(matched_range.start_line, matched_range.end_line)
+    pair_id = f"pair_{state.next_pair_index:06d}" if status == "exact" else f"probable_{active.answer_unit_id}"
+    return MatchEntry(
+        pair_id=pair_id,
+        order_index=active.order_index,
+        status=status,
+        answer=active,
+        question_source_range=matched_range,
+        question_excerpt=matched_range.excerpt_head or question_text[:200],
+        question_figure_relpaths=select_figure_relpaths(
+            doc_kind="question",
+            source_range=matched_range,
+            content_text=question_text,
+            inline_paths=question_doc.image_paths_in_range(matched_range.start_line, matched_range.end_line),
+            figure_assets=figure_assets,
+        ),
+        match=MatchPayload.from_payload(response),
+    )
+
+
+def _try_label_window_rescue(
+    *,
+    active: AnswerUnit,
+    question_doc,
+    record: MatchRecord,
+    state: MatchState,
+    steps: list[dict[str, Any]],
+    model_client: StructuredModelClient,
+    figure_assets,
+    reasoning_effort: str,
+    config: Stage4Config,
+    allow_backward: bool,
+    context_label: str,
+    should_stop: StopChecker,
+) -> dict[str, Any] | None:
+    candidates = _build_question_label_rescue_candidates(
+        active=active,
+        question_doc=question_doc,
+        record=record,
+        state=state,
+        steps=steps,
+        config=config,
+        allow_backward=allow_backward,
+    )
+    if not candidates:
+        return None
+
+    best_probable: dict[str, Any] | None = None
+    for candidate in candidates:
+        start_line = int(candidate["start_line"])
+        end_line = int(candidate["end_line"])
+        raise_if_stop_requested(
+            should_stop,
+            location=f"before label rescue for {active.answer_unit_id} near line {candidate['anchor_line']}",
+        )
+        response = match_question_window(
+            model_client=model_client,
+            payload={
+                "active_answer_unit": {
+                    "raw_label": active.raw_label,
+                    "answer_excerpt": active.answer_excerpt,
+                    "analysis_excerpt": active.analysis_excerpt,
+                    "source_range": active.source_range,
+                },
+                "question_window_range": {"start_line": start_line, "end_line": end_line},
+                "question_window_text": question_doc.numbered_model_window_text(start_line, end_line),
+                "is_end_of_document": end_line >= question_doc.line_count,
+            },
+            metadata={
+                "answer_label": active.raw_label,
+                "window_start_line": start_line,
+                "window_end_line": end_line,
+                "is_end_of_document": end_line >= question_doc.line_count,
+                "window_lines": _window_lines(question_doc, start_line, end_line),
+                "label_rescue_mode": True,
+                "label_rescue_anchor_line": candidate["anchor_line"],
+            },
+            reasoning_effort=reasoning_effort,
+        )
+        response = _normalize_match_response_to_window(
+            response=response,
+            window_start_line=start_line,
+            window_end_line=end_line,
+            record=record,
+            context_label=context_label,
+        )
+        decision = str(response.get("decision", "")).strip()
+        if decision == "accept_exact":
+            return {
+                "decision": "accept_exact",
+                "match_entry": _build_match_entry(
+                    state=state,
+                    active=active,
+                    question_doc=question_doc,
+                    figure_assets=figure_assets,
+                    response=response,
+                    status="exact",
+                ),
+                "question_window": {"start_line": start_line, "end_line": end_line},
+                "step_extra": {
+                    "label_rescue_anchor_line": candidate["anchor_line"],
+                    "label_rescue_candidate_count": len(candidates),
+                },
+            }
+        if decision == "accept_probable":
+            probable = {
+                "decision": "accept_probable",
+                "match_entry": _build_match_entry(
+                    state=state,
+                    active=active,
+                    question_doc=question_doc,
+                    figure_assets=figure_assets,
+                    response=response,
+                    status="probable",
+                ),
+                "question_window": {"start_line": start_line, "end_line": end_line},
+                "step_extra": {
+                    "label_rescue_anchor_line": candidate["anchor_line"],
+                    "label_rescue_candidate_count": len(candidates),
+                },
+            }
+            if best_probable is None:
+                best_probable = probable
+            else:
+                current_confidence = float(probable["match_entry"].match.confidence)
+                best_confidence = float(best_probable["match_entry"].match.confidence)
+                if current_confidence > best_confidence:
+                    best_probable = probable
+    return best_probable
+
+
+def _build_question_label_rescue_candidates(
+    *,
+    active: AnswerUnit,
+    question_doc,
+    record: MatchRecord,
+    state: MatchState,
+    steps: list[dict[str, Any]],
+    config: Stage4Config,
+    allow_backward: bool,
+) -> list[dict[str, int]]:
+    label_token = _normalize_answer_match_token(active.raw_label)
+    if not label_token:
+        return []
+
+    lane_key = _normalized_question_lane_key(active.question_lane_key)
+    lane_anchor = state.question_lane_cursors.get(lane_key, _initial_question_cursor(steps))
+    current_cursor = max(1, int(state.question_cursor or 1))
+    answer_heading_tokens = tokenize_for_overlap(" ".join(active.source_range.heading_path))
+    occupied_ranges = [
+        (match.question_source_range.start_line, match.question_source_range.end_line)
+        for match in record.matches
+        if match.status == "exact"
+    ]
+    candidates: list[tuple[int, float, int, dict[str, int]]] = []
+    for anchor_line, anchor_token in _question_anchor_candidate_lines(question_doc):
+        if anchor_token != label_token:
+            continue
+        if any(start_line <= anchor_line <= end_line for start_line, end_line in occupied_ranges):
+            continue
+        if not allow_backward and anchor_line + 2 < lane_anchor:
+            continue
+        start_line, end_line = _question_rescue_window_bounds(
+            question_doc=question_doc,
+            anchor_line=anchor_line,
+            config=config,
+        )
+        direction_penalty = 0 if anchor_line >= lane_anchor else 5000
+        question_heading_tokens = tokenize_for_overlap(" ".join(question_doc.lines[anchor_line - 1].heading_path))
+        heading_overlap = 0.0
+        if answer_heading_tokens and question_heading_tokens:
+            heading_overlap = len(answer_heading_tokens & question_heading_tokens) / max(
+                len(answer_heading_tokens),
+                len(question_heading_tokens),
+            )
+        distance = abs(anchor_line - current_cursor)
+        candidates.append(
+            (
+                direction_penalty,
+                -heading_overlap,
+                distance,
+                {
+                    "anchor_line": anchor_line,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                },
+            )
+        )
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]["anchor_line"]))
+    return [item[3] for item in candidates[: config.question_label_rescue_max_candidates]]
+
+
+def _normalize_answer_match_token(text: str) -> str:
+    match = MATCH_LABEL_TOKEN_RE.search(str(text or ""))
+    if match is None:
+        return ""
+    return re.sub(r"\s+", "", match.group(0)).lower()
+
+
+def _question_anchor_candidate_lines(question_doc) -> list[tuple[int, str]]:
+    rows: list[tuple[int, str]] = []
+    for line in question_doc.lines:
+        token = _normalize_question_anchor_label(line.text)
+        if token:
+            rows.append((line.line_no, token))
+    return rows
+
+
+def _normalize_question_anchor_label(text: str) -> str:
+    signal = _extract_bold_inner_text(text) or str(text or "").strip()
+    if not signal or not QUESTION_ANCHOR_START_RE.match(signal):
+        return ""
+    match = MATCH_LABEL_TOKEN_RE.match(signal)
+    if match is None:
+        return ""
+    return re.sub(r"\s+", "", match.group(0)).lower()
+
+
+def _question_rescue_window_bounds(
+    *,
+    question_doc,
+    anchor_line: int,
+    config: Stage4Config,
+) -> tuple[int, int]:
+    start_line = question_doc.clamp_line(anchor_line)
+    hard_end = question_doc.clamp_line(start_line + config.question_label_rescue_window_lines - 1)
+    next_anchor = _find_next_question_anchor_line(question_doc, start_line=start_line + 1, end_line=hard_end)
+    end_line = next_anchor - 1 if next_anchor is not None else hard_end
+    end_line = max(start_line, question_doc.clamp_line(end_line))
+    return start_line, end_line
+
+
+def _find_next_question_anchor_line(question_doc, *, start_line: int, end_line: int) -> int | None:
+    if end_line < start_line:
+        return None
+    start_index = question_doc.clamp_line(start_line)
+    end_index = question_doc.clamp_line(end_line)
+    for line in question_doc.lines[start_index - 1 : end_index]:
+        if _normalize_question_anchor_label(line.text):
+            return line.line_no
+    return None
+
+
+def _answer_label_number_regressed(*, record: MatchRecord, active: AnswerUnit) -> bool:
+    if active.order_index <= 1:
+        return False
+    previous = next(
+        (item for item in reversed(record.answer_units) if item.order_index < active.order_index),
+        None,
+    )
+    if previous is None:
+        return False
+    current_number = _leading_label_number(active.raw_label)
+    previous_number = _leading_label_number(previous.raw_label)
+    return (
+        current_number is not None
+        and previous_number is not None
+        and current_number < previous_number
+    )
+
+
+def _leading_label_number(text: str) -> int | None:
+    match = re.match(r"\s*(\d+)", str(text or ""))
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _add_record_warning(record: MatchRecord, message: str) -> None:
+    warning = str(message).strip()
+    if warning and warning not in record.warnings:
+        record.warnings.append(warning)
+
+
+def _normalize_match_response_to_window(
+    *,
+    response: dict[str, Any] | None,
+    window_start_line: int,
+    window_end_line: int,
+    record: MatchRecord,
+    context_label: str,
+) -> dict[str, Any]:
+    normalized = dict(response or {})
+    decision = str(normalized.get("decision", "")).strip()
+    if decision not in {"accept_exact", "accept_probable"}:
+        return normalized
+
+    matched_range_payload = normalized.get("matched_range")
+    invalid_reason = ""
+    suspicion_flag = "invalid_matched_range"
+
+    if not isinstance(matched_range_payload, dict):
+        invalid_reason = f"{context_label} returned {decision} without matched_range."
+        suspicion_flag = "missing_matched_range"
+    else:
+        matched_range = SourceRange.from_payload(matched_range_payload)
+        if matched_range.end_line < matched_range.start_line:
+            invalid_reason = (
+                f"{context_label} returned {decision} with reversed matched_range "
+                f"[{matched_range.start_line}, {matched_range.end_line}]."
+            )
+            suspicion_flag = "reversed_matched_range"
+        elif matched_range.start_line < window_start_line or matched_range.end_line > window_end_line:
+            invalid_reason = (
+                f"{context_label} returned {decision} range "
+                f"[{matched_range.start_line}, {matched_range.end_line}] outside current "
+                f"question window [{window_start_line}, {window_end_line}]."
+            )
+            suspicion_flag = "matched_range_out_of_window"
+
+    if not invalid_reason:
+        return normalized
+
+    original_reason = str(normalized.get("reason", "")).strip()
+    evidence = [str(item) for item in normalized.get("evidence", []) if str(item).strip()]
+    evidence.append(f"window=[{window_start_line},{window_end_line}]")
+    suspicion_flags = [str(item) for item in normalized.get("suspicion_flags", []) if str(item).strip()]
+    if suspicion_flag not in suspicion_flags:
+        suspicion_flags.append(suspicion_flag)
+
+    _add_record_warning(record, invalid_reason)
+
+    normalized.update(
+        {
+            "decision": "need_more_question_context",
+            "matched_range": None,
+            "candidate_kind": "unknown",
+            "confidence": 0.0,
+            "score_gap": 0.0,
+            "reason": f"{invalid_reason} Original reason: {original_reason}" if original_reason else invalid_reason,
+            "evidence": evidence,
+            "suspicion_flags": suspicion_flags,
+        }
+    )
+    return normalized
+
+
+def _record_pending_compensation_failure(
+    *,
+    context: Stage4Context,
+    question_doc,
+    record: MatchRecord,
+    checkpoint: MatchCheckpoint,
+    steps: list[dict[str, Any]],
+    action: str,
+    error_message: str,
+    answer_window: dict[str, int] | None,
+) -> None:
+    message = str(error_message).strip() or "pending compensation failed"
+    _add_record_warning(record, f"stage4 pending compensation skipped: {message}")
+    _append_step(
+        steps,
+        kind="pending_compensation",
+        decision="runtime_error_skipped",
+        action=action,
+        state=checkpoint.state,
+        answer_window=answer_window,
+        question_window=None,
+        extra={"error_message": message[:400]},
+    )
+    _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
+
+
 def _run_pending_compensation_pass(
     *,
     context: Stage4Context,
@@ -681,21 +2007,28 @@ def _run_pending_compensation_pass(
     reasoning_effort: str,
     newly_confirmed_exact: MatchEntry | None = None,
     final_pass: bool,
+    should_stop: StopChecker,
 ) -> None:
     while record.pending:
+        raise_if_stop_requested(should_stop, location="pending compensation loop")
         changed = False
-        exact_matches = _sorted_exact_matches(record)
         pending_snapshot = sorted(list(record.pending), key=lambda item: item.order_index)
         for pending in pending_snapshot:
+            raise_if_stop_requested(
+                should_stop,
+                location=f"before pending compensation for {pending.answer_unit_id}",
+            )
             if not any(item.answer_unit_id == pending.answer_unit_id for item in record.pending):
                 continue
+            unit = _find_answer_unit(record, pending.answer_unit_id)
+            if unit is None:
+                _remove_pending(record, pending.answer_unit_id)
+                changed = True
+                break
             if newly_confirmed_exact is not None:
-                right_exact = _neighbor_exact_match(
-                    exact_matches,
-                    order_index=pending.order_index,
-                    direction="right",
-                )
-                if right_exact is None or right_exact.answer.answer_unit_id != newly_confirmed_exact.answer.answer_unit_id:
+                pending_lane_key = _normalized_question_lane_key(unit.question_lane_key)
+                exact_lane_key = _normalized_question_lane_key(newly_confirmed_exact.answer.question_lane_key)
+                if pending_lane_key != exact_lane_key:
                     continue
             changed_this_round = _attempt_pending_compensation(
                 context=context,
@@ -708,7 +2041,9 @@ def _run_pending_compensation_pass(
                 figure_assets=figure_assets,
                 reasoning_effort=reasoning_effort,
                 pending=pending,
+                unit=unit,
                 final_pass=final_pass,
+                should_stop=should_stop,
             )
             if changed_this_round:
                 changed = True
@@ -730,120 +2065,162 @@ def _attempt_pending_compensation(
     figure_assets,
     reasoning_effort: str,
     pending: PendingAnswer,
+    unit: AnswerUnit | None,
     final_pass: bool,
+    should_stop: StopChecker,
 ) -> bool:
-    unit = _find_answer_unit(record, pending.answer_unit_id)
     if unit is None:
         _remove_pending(record, pending.answer_unit_id)
         return True
 
+    lane_key = _normalized_question_lane_key(unit.question_lane_key)
     compensation_window = _build_pending_compensation_window(
         record=record,
         pending=pending,
+        unit=unit,
         question_doc=question_doc,
         steps=steps,
     )
-    if compensation_window is None:
-        return False
-
-    pending.left_anchor_order_index = compensation_window["left_anchor_order_index"]
-    pending.right_anchor_order_index = compensation_window["right_anchor_order_index"]
-    pending.last_window_start_line = compensation_window["start_line"]
-    pending.last_window_end_line = compensation_window["end_line"]
-
-    start_line = compensation_window["start_line"]
-    end_line = compensation_window["end_line"]
-    response = match_question_window(
-        model_client=model_client,
-        payload={
-            "active_answer_unit": {
-                "raw_label": unit.raw_label,
-                "answer_excerpt": unit.answer_excerpt,
-                "analysis_excerpt": unit.analysis_excerpt,
-                "source_range": unit.source_range,
-            },
-            "question_window_range": {"start_line": start_line, "end_line": end_line},
-            "question_window_text": question_doc.numbered_model_window_text(start_line, end_line),
-            "is_end_of_document": end_line >= question_doc.line_count,
-        },
-        metadata={
-            "answer_label": unit.raw_label,
-            "window_start_line": start_line,
-            "window_end_line": end_line,
-            "is_end_of_document": end_line >= question_doc.line_count,
-            "window_lines": _window_lines(question_doc, start_line, end_line),
-            "compensation_mode": True,
-            "left_anchor_order_index": compensation_window["left_anchor_order_index"],
-            "right_anchor_order_index": compensation_window["right_anchor_order_index"],
-        },
-        reasoning_effort=reasoning_effort,
-    )
-    decision = str(response.get("decision", "")).strip()
+    decision = ""
     action = "compensation_no_change"
     changed = False
+    logged_question_window: dict[str, int] | None = None
+    retry_reason = ""
+    lane_cursor_line: int | None = None
+    step_extra: dict[str, Any] = {
+        "pending_answer_unit_id": unit.answer_unit_id,
+        "question_lane_key": lane_key,
+    }
 
-    if decision == "accept_exact":
-        matched_range_payload = SourceRange.from_payload(response.get("matched_range"))
-        matched_range = question_doc.build_source_range(
-            matched_range_payload.start_line,
-            matched_range_payload.end_line,
+    if compensation_window is not None:
+        pending.left_anchor_order_index = compensation_window["left_anchor_order_index"]
+        pending.right_anchor_order_index = compensation_window["right_anchor_order_index"]
+        pending.last_window_start_line = compensation_window["start_line"]
+        pending.last_window_end_line = compensation_window["end_line"]
+
+        start_line = int(compensation_window["start_line"])
+        end_line = int(compensation_window["end_line"])
+        logged_question_window = {"start_line": start_line, "end_line": end_line}
+        step_extra.update(
+            {
+                "left_anchor_order_index": compensation_window["left_anchor_order_index"],
+                "right_anchor_order_index": compensation_window["right_anchor_order_index"],
+                "compensation_window_mode": str(compensation_window.get("window_mode", "")),
+            }
         )
-        question_text = question_doc.raw_text(matched_range.start_line, matched_range.end_line)
-        match_entry = MatchEntry(
-            pair_id=f"pair_{checkpoint.state.next_pair_index:06d}",
-            order_index=unit.order_index,
-            status="exact",
-            answer=unit,
-            question_source_range=matched_range,
-            question_excerpt=matched_range.excerpt_head or question_text[:200],
-            question_figure_relpaths=select_figure_relpaths(
-                doc_kind="question",
-                source_range=matched_range,
-                content_text=question_text,
-                inline_paths=question_doc.image_paths_in_range(matched_range.start_line, matched_range.end_line),
+
+        raise_if_stop_requested(
+            should_stop,
+            location=f"before pending compensation match for {unit.answer_unit_id}",
+        )
+        response = match_question_window(
+            model_client=model_client,
+            payload={
+                "active_answer_unit": {
+                    "raw_label": unit.raw_label,
+                    "answer_excerpt": unit.answer_excerpt,
+                    "analysis_excerpt": unit.analysis_excerpt,
+                    "source_range": unit.source_range,
+                },
+                "question_window_range": {"start_line": start_line, "end_line": end_line},
+                "question_window_text": question_doc.numbered_model_window_text(start_line, end_line),
+                "is_end_of_document": end_line >= question_doc.line_count,
+            },
+            metadata={
+                "answer_label": unit.raw_label,
+                "window_start_line": start_line,
+                "window_end_line": end_line,
+                "is_end_of_document": end_line >= question_doc.line_count,
+                "window_lines": _window_lines(question_doc, start_line, end_line),
+                "compensation_mode": True,
+                "left_anchor_order_index": compensation_window["left_anchor_order_index"],
+                "right_anchor_order_index": compensation_window["right_anchor_order_index"],
+                "question_lane_key": lane_key,
+            },
+            reasoning_effort=reasoning_effort,
+        )
+        response = _normalize_match_response_to_window(
+            response=response,
+            window_start_line=start_line,
+            window_end_line=end_line,
+            record=record,
+            context_label="pending_compensation",
+        )
+        decision = str(response.get("decision", "")).strip()
+        retry_reason = str(response.get("reason", "")).strip() or decision
+
+        if decision == "accept_exact":
+            match_entry = _build_match_entry(
+                state=checkpoint.state,
+                active=unit,
+                question_doc=question_doc,
                 figure_assets=figure_assets,
-            ),
-            match=MatchPayload.from_payload(response),
-        )
-        _store_match(record, match_entry)
-        _remove_pending(record, unit.answer_unit_id)
-        _remove_unresolved(record, unit.answer_unit_id)
-        checkpoint.state.next_pair_index += 1
-        action = "compensation_accept_exact"
-        changed = True
-    elif decision == "accept_probable":
-        matched_range_payload = SourceRange.from_payload(response.get("matched_range"))
-        matched_range = question_doc.build_source_range(
-            matched_range_payload.start_line,
-            matched_range_payload.end_line,
-        )
-        question_text = question_doc.raw_text(matched_range.start_line, matched_range.end_line)
-        _store_match(
-            record,
-            MatchEntry(
-                pair_id=f"probable_{unit.answer_unit_id}",
-                order_index=unit.order_index,
+                response=response,
+                status="exact",
+            )
+            _store_match(record, match_entry)
+            _remove_pending(record, unit.answer_unit_id)
+            _remove_unresolved(record, unit.answer_unit_id)
+            checkpoint.state.next_pair_index += 1
+            action = "compensation_accept_exact"
+            changed = True
+            lane_cursor_line = match_entry.question_source_range.end_line + 1
+        elif decision == "accept_probable":
+            match_entry = _build_match_entry(
+                state=checkpoint.state,
+                active=unit,
+                question_doc=question_doc,
+                figure_assets=figure_assets,
+                response=response,
                 status="probable",
-                answer=unit,
-                question_source_range=matched_range,
-                question_excerpt=matched_range.excerpt_head or question_text[:200],
-                question_figure_relpaths=select_figure_relpaths(
-                    doc_kind="question",
-                    source_range=matched_range,
-                    content_text=question_text,
-                    inline_paths=question_doc.image_paths_in_range(matched_range.start_line, matched_range.end_line),
-                    figure_assets=figure_assets,
-                ),
-                match=MatchPayload.from_payload(response),
-            ),
+            )
+            _store_match(record, match_entry)
+            _remove_pending(record, unit.answer_unit_id)
+            _remove_unresolved(record, unit.answer_unit_id)
+            action = "compensation_record_probable"
+            changed = True
+            lane_cursor_line = match_entry.question_source_range.end_line + 1
+
+    if not changed:
+        rescue_result = _try_label_window_rescue(
+            active=unit,
+            question_doc=question_doc,
+            record=record,
+            state=checkpoint.state,
+            steps=steps,
+            model_client=model_client,
+            figure_assets=figure_assets,
+            reasoning_effort=reasoning_effort,
+            config=Stage4Config(),
+            allow_backward=True,
+            context_label="pending_compensation_rescue",
+            should_stop=should_stop,
         )
-        _remove_pending(record, unit.answer_unit_id)
-        _remove_unresolved(record, unit.answer_unit_id)
-        action = "compensation_record_probable"
-        changed = True
+        if rescue_result is not None:
+            decision = str(rescue_result["decision"])
+            logged_question_window = dict(rescue_result["question_window"])
+            step_extra.update(dict(rescue_result.get("step_extra", {}) or {}))
+            match_entry = rescue_result["match_entry"]
+            _store_match(record, match_entry)
+            _remove_pending(record, unit.answer_unit_id)
+            _remove_unresolved(record, unit.answer_unit_id)
+            if match_entry.status == "exact":
+                checkpoint.state.next_pair_index += 1
+                action = "compensation_accept_exact_via_label_rescue"
+            else:
+                action = "compensation_record_probable_via_label_rescue"
+            changed = True
+            lane_cursor_line = match_entry.question_source_range.end_line + 1
+
+    if changed:
+        _remember_question_lane_cursor(
+            state=checkpoint.state,
+            lane_key=unit.question_lane_key,
+            line_no=lane_cursor_line or checkpoint.state.question_cursor,
+        )
     elif final_pass:
         pending.retry_count += 1
-        pending.last_retry_reason = str(response.get("reason", "")).strip() or "pending compensation exhausted"
+        pending.last_retry_reason = retry_reason or decision or "pending compensation exhausted"
         _add_unresolved(
             record,
             UnresolvedAnswer(
@@ -854,27 +2231,24 @@ def _attempt_pending_compensation(
             ),
         )
         _remove_pending(record, unit.answer_unit_id)
-        action = "compensation_mark_unresolved"
+        action = "compensation_mark_unresolved" if logged_question_window is not None else "compensation_mark_unresolved_no_window"
         changed = True
-    else:
+    elif compensation_window is not None or logged_question_window is not None:
         pending.retry_count += 1
-        pending.last_retry_reason = str(response.get("reason", "")).strip() or decision
+        pending.last_retry_reason = retry_reason or decision or "pending compensation deferred"
 
-    _append_step(
-        steps,
-        kind="pending_compensation",
-        decision=decision or "no_decision",
-        action=action,
-        state=checkpoint.state,
-        answer_window={"start_line": unit.source_range.start_line, "end_line": unit.source_range.end_line},
-        question_window={"start_line": start_line, "end_line": end_line},
-        extra={
-            "pending_answer_unit_id": unit.answer_unit_id,
-            "left_anchor_order_index": compensation_window["left_anchor_order_index"],
-            "right_anchor_order_index": compensation_window["right_anchor_order_index"],
-        },
-    )
-    _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
+    if changed or compensation_window is not None or logged_question_window is not None:
+        _append_step(
+            steps,
+            kind="pending_compensation",
+            decision=decision or "no_decision",
+            action=action,
+            state=checkpoint.state,
+            answer_window={"start_line": unit.source_range.start_line, "end_line": unit.source_range.end_line},
+            question_window=logged_question_window,
+            extra=step_extra,
+        )
+        _persist_outputs(context=context, question_doc=question_doc, record=record, checkpoint=checkpoint, steps=steps)
     return changed
 
 
@@ -882,31 +2256,26 @@ def _build_pending_compensation_window(
     *,
     record: MatchRecord,
     pending: PendingAnswer,
+    unit: AnswerUnit,
     question_doc,
     steps: list[dict[str, Any]],
-) -> dict[str, int | None] | None:
-    exact_matches = _sorted_exact_matches(record)
-    if not exact_matches:
-        return None
-
+) -> dict[str, int | None | str] | None:
+    lane_key = _normalized_question_lane_key(unit.question_lane_key)
+    exact_matches = _exact_matches_for_lane(record=record, lane_key=lane_key)
     left_exact = _neighbor_exact_match(exact_matches, order_index=pending.order_index, direction="left")
     right_exact = _neighbor_exact_match(exact_matches, order_index=pending.order_index, direction="right")
     initial_question_cursor = _initial_question_cursor(steps)
-    explored_question_end = _explored_question_upper_bound(steps, question_doc=question_doc)
-
-    if left_exact is None and right_exact is None:
+    lane_cursor = question_doc.clamp_line(
+        max(
+            initial_question_cursor,
+            int(record.state.question_lane_cursors.get(lane_key, initial_question_cursor) or initial_question_cursor),
+        )
+    )
+    if left_exact is None and right_exact is None and lane_cursor <= initial_question_cursor:
         return None
 
-    start_line = (
-        left_exact.question_source_range.end_line + 1
-        if left_exact is not None
-        else initial_question_cursor
-    )
-    end_line = (
-        right_exact.question_source_range.start_line - 1
-        if right_exact is not None
-        else explored_question_end
-    )
+    start_line = left_exact.question_source_range.end_line + 1 if left_exact is not None else initial_question_cursor
+    end_line = right_exact.question_source_range.start_line - 1 if right_exact is not None else lane_cursor
     start_line = question_doc.clamp_line(start_line)
     end_line = question_doc.clamp_line(end_line)
     if end_line < start_line:
@@ -917,12 +2286,34 @@ def _build_pending_compensation_window(
         "end_line": end_line,
         "left_anchor_order_index": left_exact.order_index if left_exact is not None else None,
         "right_anchor_order_index": right_exact.order_index if right_exact is not None else None,
+        "window_mode": (
+            "between_same_lane_exact_anchors"
+            if left_exact is not None and right_exact is not None
+            else "after_same_lane_left_exact"
+            if left_exact is not None
+            else "before_same_lane_right_exact"
+            if right_exact is not None
+            else "lane_cursor_replay"
+        ),
     }
 
 
 def _sorted_exact_matches(record: MatchRecord) -> list[MatchEntry]:
     return sorted(
         [match for match in record.matches if match.status == "exact"],
+        key=lambda item: item.order_index,
+    )
+
+
+def _exact_matches_for_lane(*, record: MatchRecord, lane_key: str) -> list[MatchEntry]:
+    normalized_lane_key = _normalized_question_lane_key(lane_key)
+    return sorted(
+        [
+            match
+            for match in record.matches
+            if match.status == "exact"
+            and _normalized_question_lane_key(match.answer.question_lane_key) == normalized_lane_key
+        ],
         key=lambda item: item.order_index,
     )
 
@@ -1048,6 +2439,9 @@ def _load_stage3_metadata(stage3_record_path: Path) -> tuple[dict[str, Any], str
     payload, _ = _read_stable_json(stage3_record_path)
     if not isinstance(payload, dict):
         raise RuntimeError("stage3_record.json does not contain a valid object payload.")
+    payload, changed = backfill_signature_defaults(payload)
+    if changed:
+        atomic_write_json(stage3_record_path, payload)
     status = str(payload.get("overall_status", "")).strip().lower()
     if status not in {"running", "completed", "completed_with_warning"}:
         raise RuntimeError(f"stage3 output dir is not in a runnable state: overall_status={status!r}")

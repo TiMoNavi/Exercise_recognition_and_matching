@@ -23,10 +23,12 @@ const dom = {
   maxQuestionPagesInput: document.getElementById("maxQuestionPagesInput"),
   maxAnswerPagesInput: document.getElementById("maxAnswerPagesInput"),
   resumeInput: document.getElementById("resumeInput"),
+  answerTwoPassModeInput: document.getElementById("answerTwoPassModeInput"),
   moveCataloguePagesInput: document.getElementById("moveCataloguePagesInput"),
   stripPagesInput: document.getElementById("stripPagesInput"),
   refreshBoardBtn: document.getElementById("refreshBoardBtn"),
   runStage0Btn: document.getElementById("runStage0Btn"),
+  runAllSelectableBtn: document.getElementById("runAllSelectableBtn"),
   runSelectedBtn: document.getElementById("runSelectedBtn"),
   stage0SummaryCard: document.getElementById("stage0SummaryCard"),
   boardCounts: document.getElementById("boardCounts"),
@@ -50,6 +52,8 @@ const dom = {
   runStageOnlyBtn: document.getElementById("runStageOnlyBtn"),
   continueAutoBtn: document.getElementById("continueAutoBtn"),
   continueAutoHint: document.getElementById("continueAutoHint"),
+  timeoutAutoContinueInput: document.getElementById("timeoutAutoContinueInput"),
+  timeoutAutoContinueHint: document.getElementById("timeoutAutoContinueHint"),
 };
 
 function getConfig() {
@@ -66,6 +70,7 @@ function getConfig() {
     max_question_pages: parseOptionalInt(dom.maxQuestionPagesInput.value),
     max_answer_pages: parseOptionalInt(dom.maxAnswerPagesInput.value),
     resume: dom.resumeInput.checked,
+    answer_two_pass_mode: dom.answerTwoPassModeInput.checked,
     move_catalogue_pages: dom.moveCataloguePagesInput.checked,
     strip_pages: dom.stripPagesInput.checked,
   };
@@ -143,10 +148,12 @@ function renderBoard(board) {
   renderRuntimeSettings(board.runtime_settings || { task_parallelism: board.max_parallel_tasks });
   renderStage0(board.stage0 || {});
   renderCounts(board.counts || {});
+  const bulkSelectableTaskIds = getBulkSelectableTaskIds(board.tasks || []);
   dom.boardUpdatedAt.textContent = board.updated_at ? `最近刷新: ${formatTime(board.updated_at)}` : "";
   dom.selectionInfo.textContent = state.selectedTaskIds.size
-    ? `已选择 ${state.selectedTaskIds.size} 本书`
-    : "未选择任务";
+    ? `已选择 ${state.selectedTaskIds.size} 本 / 可批量执行 ${bulkSelectableTaskIds.length} 本`
+    : `未选择任务 / 可批量执行 ${bulkSelectableTaskIds.length} 本`;
+  dom.runAllSelectableBtn.disabled = bulkSelectableTaskIds.length === 0;
   dom.runSelectedBtn.disabled = state.selectedTaskIds.size === 0;
 
   const tasks = board.tasks || [];
@@ -173,6 +180,10 @@ function renderBoard(board) {
       renderBoard(state.board);
     });
   });
+}
+
+function getBulkSelectableTaskIds(tasks) {
+  return tasks.filter((task) => task.bulk_selectable).map((task) => task.task_id);
 }
 
 function renderRuntimeSettings(settings) {
@@ -293,8 +304,11 @@ function renderStageCards(task) {
       const stopDisabled = !stageInfo.stop_available;
       const clearHint = stageInfo.clear_reason && clearDisabled ? `<p class="stage-reason">${escapeHtml(stageInfo.clear_reason)}</p>` : "";
       const stopHint = stageInfo.stop_reason && stopDisabled ? `<p class="stage-reason">${escapeHtml(stageInfo.stop_reason)}</p>` : "";
+      const stopNoteText = stageName === "stage4"
+        ? "\u505c\u6b62\u8bf7\u6c42\u4f1a\u5728\u5f53\u524d\u5339\u914d\u6b65\u9aa4\u7ed3\u675f\u540e\u751f\u6548\uff1b\u5982\u679c\u6b63\u5728\u7b49\u5f85\u6a21\u578b\u54cd\u5e94\uff0c\u4f1a\u5728\u8be5\u6b21\u8bf7\u6c42\u8fd4\u56de\u540e\u505c\u4f4f\u3002"
+        : "\u505c\u6b62\u8bf7\u6c42\u4f1a\u5728\u9636\u6bb5\u8fb9\u754c\u751f\u6548\uff1b\u5982\u679c\u8be5\u9636\u6bb5\u5df2\u5728\u8fd0\u884c\uff0c\u4f1a\u7b49\u5f53\u524d\u9636\u6bb5\u8fd4\u56de\u540e\u505c\u4f4f\u3002";
       const stopNote = stageInfo.stop_available
-        ? `<p class="stage-reason">停止请求会在阶段边界生效；如果该阶段已在运行，会等当前阶段返回后停住。</p>`
+        ? `<p class="stage-reason">${escapeHtml(stopNoteText)}</p>`
         : "";
       return `
         <div class="stage-card ${isActive ? "active" : ""}" data-stage-card="${escapeHtml(stageName)}" tabindex="0" role="button" aria-pressed="${isActive ? "true" : "false"}">
@@ -423,7 +437,7 @@ function stagePrimaryPath(stageName, observed) {
     return observed.matched_pairs_path || observed.output_dir || "";
   }
   if (stageName === "stage5") {
-    return observed.aggregated_json_path || observed.output_dir || "";
+    return observed.aggregated_json_path || observed.full_transcription_dir || observed.output_dir || "";
   }
   return observed.output_dir || "";
 }
@@ -485,6 +499,7 @@ function stageSummaryLines(stageName, observed) {
   }
   if (stageName === "stage5") {
     return [
+      detailLine("mode", observed.export_mode || observed.summary?.export_mode),
       detailLine("pairs", observed.summary?.pair_count),
     ].filter(Boolean);
   }
@@ -584,6 +599,7 @@ function updateTaskButtons(task) {
   const currentFromStage = dom.fromStageSelect.value;
   const currentSingleStage = dom.singleStageSelect.value;
   const continueAction = task.continue_action || {};
+  const timeoutAutoContinue = task.timeout_auto_continue || {};
   dom.runFromStageBtn.textContent = `从 ${currentFromStage} 执行到 stage5`;
   dom.runStageOnlyBtn.textContent = `只执行 ${currentSingleStage}`;
   dom.runFullBtn.disabled = task.readiness_status !== "ready_full" || isTaskBusy(task);
@@ -598,6 +614,14 @@ function updateTaskButtons(task) {
         .filter(Boolean)
         .join(" | ")
     : (continueAction.reason || "");
+  dom.timeoutAutoContinueInput.checked = Boolean(timeoutAutoContinue.enabled);
+  dom.timeoutAutoContinueInput.disabled = task.task_kind === "gray";
+  dom.timeoutAutoContinueHint.textContent = [
+    timeoutAutoContinue.scheduled ? `已计划于 ${formatTime(timeoutAutoContinue.scheduled_for)} 自动继续` : "",
+    timeoutAutoContinue.reason || "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
 }
 
 function isTaskBusy(task) {
@@ -635,6 +659,9 @@ function clearTaskDetail() {
   dom.stageFocusPanel.classList.add("hidden");
   dom.stageFocusPanel.innerHTML = "";
   dom.continueAutoHint.textContent = "";
+  dom.timeoutAutoContinueInput.checked = false;
+  dom.timeoutAutoContinueInput.disabled = true;
+  dom.timeoutAutoContinueHint.textContent = "";
 }
 
 async function runStage0() {
@@ -667,13 +694,18 @@ async function saveRuntimeSettings() {
 }
 
 async function runSelectedTasks() {
+  const selectedTaskIds = [...state.selectedTaskIds];
+  if (!selectedTaskIds.length) {
+    flash("没有可提交的选中任务", true);
+    return;
+  }
   const config = getConfig();
   await fetchJson("/api/tasks/run-bulk", {
     method: "POST",
     body: JSON.stringify({
       source_root: config.source_root,
       workspace_root: config.workspace_root,
-      task_ids: [...state.selectedTaskIds],
+      task_ids: selectedTaskIds,
       provider_profile: config.provider_profile,
       model: config.model,
       reasoning_effort: config.reasoning_effort,
@@ -685,10 +717,23 @@ async function runSelectedTasks() {
       resume: config.resume,
       max_question_pages: config.max_question_pages,
       max_answer_pages: config.max_answer_pages,
+      answer_two_pass_mode: config.answer_two_pass_mode,
     }),
   });
-  flash("批量任务已提交");
+  flash(`批量任务已提交：${selectedTaskIds.length} 本`);
   await loadBoard();
+}
+
+async function runAllSelectableTasks() {
+  await loadBoard();
+  const taskIds = getBulkSelectableTaskIds((state.board || {}).tasks || []);
+  if (!taskIds.length) {
+    flash("当前 source_root 没有可批量执行的任务", true);
+    return;
+  }
+  state.selectedTaskIds = new Set(taskIds);
+  renderBoard(state.board);
+  await runSelectedTasks();
 }
 
 async function runCurrentTask(mode, stage = null) {
@@ -714,6 +759,7 @@ async function runCurrentTask(mode, stage = null) {
       resume: config.resume,
       max_question_pages: config.max_question_pages,
       max_answer_pages: config.max_answer_pages,
+      answer_two_pass_mode: config.answer_two_pass_mode,
     }),
   });
   flash(`任务 ${state.currentTaskId} 已提交`);
@@ -741,9 +787,32 @@ async function continueCurrentTask() {
       strip_pages: config.strip_pages,
       max_question_pages: config.max_question_pages,
       max_answer_pages: config.max_answer_pages,
+      answer_two_pass_mode: config.answer_two_pass_mode,
     }),
   });
   flash(`已继续自动执行：${state.currentTaskId}`);
+  await loadTask(state.currentTaskId);
+  await loadBoard();
+}
+
+async function setCurrentTaskTimeoutAutoContinue(enabled) {
+  if (!state.currentTaskId) {
+    return;
+  }
+  const config = getConfig();
+  await fetchJson(`/api/tasks/${encodeURIComponent(state.currentTaskId)}/timeout-auto-continue`, {
+    method: "POST",
+    body: JSON.stringify({
+      source_root: config.source_root,
+      workspace_root: config.workspace_root,
+      enabled: Boolean(enabled),
+    }),
+  });
+  flash(
+    enabled
+      ? `已开启超时后自动继续：${state.currentTaskId}`
+      : `已关闭超时后自动继续：${state.currentTaskId}`,
+  );
   await loadTask(state.currentTaskId);
   await loadBoard();
 }
@@ -859,6 +928,14 @@ dom.runStage0Btn.addEventListener("click", async () => {
   }
 });
 
+dom.runAllSelectableBtn.addEventListener("click", async () => {
+  try {
+    await runAllSelectableTasks();
+  } catch (error) {
+    flash(error.message, true);
+  }
+});
+
 dom.runSelectedBtn.addEventListener("click", async () => {
   try {
     await runSelectedTasks();
@@ -925,6 +1002,15 @@ dom.continueAutoBtn.addEventListener("click", async () => {
   try {
     await continueCurrentTask();
   } catch (error) {
+    flash(error.message, true);
+  }
+});
+
+dom.timeoutAutoContinueInput.addEventListener("change", async () => {
+  try {
+    await setCurrentTaskTimeoutAutoContinue(dom.timeoutAutoContinueInput.checked);
+  } catch (error) {
+    dom.timeoutAutoContinueInput.checked = !dom.timeoutAutoContinueInput.checked;
     flash(error.message, true);
   }
 });

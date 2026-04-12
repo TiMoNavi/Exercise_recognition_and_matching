@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from stage1.json_io import read_json, read_jsonl, to_jsonable
+from stage3.record import backfill_signature_defaults
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -34,7 +35,13 @@ def atomic_write_jsonl(path: Path, rows: list[Any]) -> None:
 def read_json_if_exists(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
-    return read_json(path)
+    payload = read_json(path)
+    if not isinstance(payload, dict):
+        return payload
+    normalized_payload, changed = backfill_signature_defaults(payload)
+    if changed:
+        atomic_write_json(path, normalized_payload)
+    return normalized_payload
 
 
 def read_jsonl_if_exists(path: Path) -> list[dict[str, Any]]:

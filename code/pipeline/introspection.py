@@ -220,6 +220,7 @@ def snapshot_stage5(book_root: Path) -> dict[str, Any]:
             return {"status": "not_started", "record_path": str(record_path), "output_dir": str(result_dir)}
         summary = {
             "status": "completed",
+            "export_mode": "full",
             "output_dir": str(result_dir),
             "record_path": str(record_path),
             "aggregated_json_path": str(aggregated_json_path) if aggregated_json_path is not None else None,
@@ -232,6 +233,8 @@ def snapshot_stage5(book_root: Path) -> dict[str, Any]:
             "started_at": None,
             "finished_at": None,
             "warning_count": 0,
+            "export_mode": summary.get("export_mode"),
+            "full_transcription_dir": summary.get("full_transcription_dir"),
             "aggregated_json_path": str(aggregated_json_path) if aggregated_json_path is not None else None,
             "preview_path": str(preview_path) if preview_path is not None else None,
             "summary": summary,
@@ -245,6 +248,8 @@ def snapshot_stage5(book_root: Path) -> dict[str, Any]:
         "started_at": payload.get("started_at"),
         "finished_at": payload.get("finished_at"),
         "warning_count": int(payload.get("warning_count", 0) or 0),
+        "export_mode": summary.get("export_mode"),
+        "full_transcription_dir": summary.get("full_transcription_dir"),
         "aggregated_json_path": summary.get("aggregated_json_path"),
         "preview_path": summary.get("preview_path"),
         "summary": summary,
