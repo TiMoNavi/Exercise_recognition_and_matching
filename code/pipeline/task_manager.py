@@ -86,7 +86,7 @@ class AutoContinueHandle:
 
 
 class TaskBoardManager:
-    def __init__(self, *, max_parallel_tasks: int = 2) -> None:
+    def __init__(self, *, max_parallel_tasks: int = 40) -> None:
         self._lock = threading.RLock()
         self._slots = threading.Condition(self._lock)
         self._active_tasks: dict[tuple[str, str], TaskHandle] = {}

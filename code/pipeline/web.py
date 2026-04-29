@@ -64,7 +64,7 @@ class TaskRunRequest(BaseModel):
 class RuntimeSettingsRequest(BaseModel):
     source_root: str = "source_file"
     workspace_root: str = "workspace"
-    task_parallelism: int = Field(default=2, ge=1)
+    task_parallelism: int = Field(default=40, ge=1)
 
 
 class TaskStageActionRequest(BaseModel):

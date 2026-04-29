@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-DEFAULT_TARGET_ROOT = Path(r"F:\教材结果")
+DEFAULT_TARGET_ROOT = Path(r"F:\教材结果\试卷")
+PAPERS_DIRNAME = "试卷"
 SEGMENT_TARGET_NAMES = {
     "source_file": "sourcefile",
     "workspace": "workspace",
@@ -17,23 +18,21 @@ SEGMENT_TARGET_NAMES = {
 }
 SOURCE_ROOT_RE = re.compile(r"^source_file\d+$")
 YEAR_RE = re.compile(r"(20\d{2})")
+
 SUBJECTS = ("语文", "数学", "英语", "物理", "化学", "生物", "政治", "历史", "地理")
 REGIONS = (
-    "陕西、山西、青海、宁夏",
-    "陕西、山西、宁夏、青海",
     "黑龙江、吉林、辽宁、内蒙古",
-    "辽宁、黑龙江、吉林、内蒙古",
+    "陕西、山西、宁夏、青海",
+    "陕西、山西、青海、宁夏",
     "全国甲卷",
     "全国乙卷",
     "全国一卷",
     "全国二卷",
-    "全国卷",
     "新高考Ⅰ卷",
     "新高考Ⅱ卷",
-    "新课标Ⅰ",
-    "新课标Ⅱ",
-    "新课标",
-    "课标卷",
+    "新课标Ⅰ卷",
+    "新课标Ⅱ卷",
+    "新课标卷",
     "北京",
     "天津",
     "上海",
@@ -66,6 +65,13 @@ REGIONS = (
     "新疆",
     "内蒙古",
 )
+REGION_ALIASES = (
+    ("甲卷", "全国甲卷"),
+    ("乙卷", "全国乙卷"),
+    ("新课标", "新课标卷"),
+    ("课标卷", "新课标卷"),
+    ("陕晋宁青", "陕西、山西、宁夏、青海"),
+)
 
 
 @dataclass(frozen=True)
@@ -95,7 +101,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Move completed stage5 exam-paper books into "
-            "<target>/试卷/<学科>/<年份>/<book>/sourcefile|workspace|result."
+            "<target>/<subject>/<region>/<year>/<book>/sourcefile|workspace|result. "
+            "The target can be either the papers root itself or its parent directory."
         )
     )
     parser.add_argument(
@@ -165,14 +172,18 @@ def main() -> int:
         move_book(plan)
 
     print("")
-    print(f"Moved {len(plans)} completed book(s) into {target_root / '试卷'}")
+    print(f"Moved {len(plans)} completed book(s) into {target_root}")
     return 0
 
 
 def normalize_target_root(repo_root: Path, raw_target_root: Path) -> Path:
     if raw_target_root.is_absolute():
-        return raw_target_root
-    return (repo_root / raw_target_root).resolve()
+        resolved_root = raw_target_root
+    else:
+        resolved_root = (repo_root / raw_target_root).resolve()
+    if resolved_root.name == PAPERS_DIRNAME:
+        return resolved_root
+    return resolved_root / PAPERS_DIRNAME
 
 
 def normalize_source_root(repo_root: Path, raw_source_root: Path) -> Path:
@@ -197,7 +208,8 @@ def build_move_plans(
     for source_root in roots:
         if not source_root.is_dir():
             continue
-        for source_file_dir in sorted((path for path in source_root.iterdir() if path.is_dir()), key=lambda item: item.name):
+        source_dirs = sorted((path for path in source_root.iterdir() if path.is_dir()), key=lambda item: item.name)
+        for source_file_dir in source_dirs:
             book_name = source_file_dir.name
             if requested_books and book_name not in requested_books:
                 continue
@@ -225,7 +237,7 @@ def build_move_plans(
                     source_file_dir=source_file_dir,
                     workspace_dir=workspace_dir,
                     result_dir=result_dir,
-                    target_book_root=target_root / "试卷" / subject / region / year / book_name,
+                    target_book_root=target_root / subject / region / year / book_name,
                 )
             )
 
@@ -260,20 +272,11 @@ def detect_year(book_name: str) -> str:
 def detect_region(book_name: str) -> str:
     for region in REGIONS:
         if region in book_name:
-            return normalize_region(region)
+            return region
+    for alias, canonical_region in REGION_ALIASES:
+        if alias in book_name:
+            return canonical_region
     return "未知省份"
-
-
-def normalize_region(region: str) -> str:
-    if region == "新课标Ⅰ":
-        return "新课标Ⅰ卷"
-    if region == "新课标Ⅱ":
-        return "新课标Ⅱ卷"
-    if region == "新课标":
-        return "新课标卷"
-    if region == "课标卷":
-        return "新课标卷"
-    return region
 
 
 def detect_stage5_completed(*, workspace_dir: Path, result_dir: Path) -> tuple[bool, Path | None]:

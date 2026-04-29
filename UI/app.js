@@ -63,7 +63,7 @@ function getConfig() {
     provider_profile: dom.providerProfileInput.value.trim() || null,
     model: dom.modelInput.value.trim() || "gpt-5.4",
     reasoning_effort: dom.reasoningInput.value,
-    task_parallelism: parseInt(dom.maxParallelTasksInput.value || "2", 10),
+    task_parallelism: parseInt(dom.maxParallelTasksInput.value || "40", 10),
     dpi: parseInt(dom.dpiInput.value || "200", 10),
     prefix_limit: parseInt(dom.prefixLimitInput.value || "12", 10),
     suffix_limit: parseInt(dom.suffixLimitInput.value || "12", 10),
@@ -187,7 +187,7 @@ function getBulkSelectableTaskIds(tasks) {
 }
 
 function renderRuntimeSettings(settings) {
-  const taskParallelism = parseInt(settings.task_parallelism || settings.max_parallel_tasks || "2", 10);
+  const taskParallelism = parseInt(settings.task_parallelism || settings.max_parallel_tasks || "40", 10);
   if (Number.isFinite(taskParallelism) && document.activeElement !== dom.maxParallelTasksInput) {
     dom.maxParallelTasksInput.value = String(taskParallelism);
   }

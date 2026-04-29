@@ -44,3 +44,7 @@ tmp_*/
 # Ad-hoc debug / smoke outputs
 tmp_crop_validate_*/
 tmp_stage4_smoke/
+
+# Local-only helper scripts / generated presentation notes
+tools/start_local_services_after_reboot.ps1
+docs/*stage2-stage4*.md
